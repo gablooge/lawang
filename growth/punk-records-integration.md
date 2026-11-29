@@ -193,11 +193,11 @@ It does **not** mean the person loses the content. It cannot:
   every machine of theirs and pushed to their remote, and the receiver never sees it and never
   removes it. Nobody has to be trying to keep anything.
 - A person who stops syncing, or who works offline, keeps the last copy.
-- Old git objects can stay readable in the person's bare clone for a while after a revocation.
-  Anyone can read them with plain `git` until garbage collection removes them. How long that takes
-  depends on git's settings (`gc.pruneExpire` and the `gc.auto` thresholds) and on when garbage
-  collection runs, and packed objects are handled differently from loose ones (`git help gc`,
-  `git help prune`). Nothing Lawang or the receiver does controls it.
+- Old git objects can stay readable in the person's bare clone after a revocation, with no upper
+  bound. Anyone can read them with plain `git` until garbage collection removes them, which may be
+  never: it depends on git's settings (`gc.pruneExpire` and the `gc.auto` thresholds) and on when
+  garbage collection runs, and packed objects are handled differently from loose ones
+  (`git help gc`, `git help prune`). Nothing Lawang or the receiver does controls it.
 - A git host may keep unreachable commits for some time and may show them by hash.
 - Any person can copy a file. Punk Records is built to put copies on disks.
 
