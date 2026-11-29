@@ -50,8 +50,8 @@ type RenewalOptions struct {
 //
 // # Tenant isolation
 //
-// What is due is found across tenants, as lawang_worker, which reads the id, the tenant and the
-// renewal time and nothing else. Each subscription is then read, renewed and written under its
+// What is due is found across tenants, as lawang_worker, which reads the id, the tenant, the
+// provider and the renewal time and nothing else. Each subscription is then read, renewed and written under its
 // own tenant: the row comes from a transaction bound to that tenant, so the Subscription handed to
 // Renew names the tenant whose row it is, and Renew reads that tenant's credential and no other.
 // Nothing here reads a credential itself.
@@ -62,10 +62,11 @@ type RenewalOptions struct {
 //     count goes back to zero.
 //   - A new registration, because the provider no longer had the old one and the registrar made
 //     it again (Registrar.Renew). It is written only while the row still records the old one. A
-//     row deleted meanwhile, or registered again by the operator API, is left alone, and the new
-//     registration is deregistered, as this subscription's tenant and provider whatever the
-//     registrar labelled it, so a renewal never brings back a connection somebody deleted and
-//     never leaves a webhook posting deliveries no row records.
+//     row registered again by the operator API meanwhile is left alone, and the new registration
+//     is deregistered, as this subscription's tenant and provider whatever the registrar
+//     labelled it, so a renewal never overwrites a newer registration and never leaves a webhook
+//     posting deliveries no row records. A deletion cannot happen meanwhile: the renewal holds
+//     the connection's lock, which the operator API's deletion waits for (ADR 20, decision 4).
 //   - An error. The attempt is counted and the next one put off, doubling from Retry to MaxRetry.
 //     Nothing is removed for failing: a registration that lapses is retried, and retrying it is
 //     what recovers it once the provider answers again.
@@ -106,7 +107,15 @@ func NewRenewal(db *store.DB, reg *provider.Registry, opts RenewalOptions) (*Ren
 // Pass renews what is due now, at most one batch, one subscription after the other. It stops
 // between two subscriptions when ctx is done (a shutdown, or the sweep lock lost), and never in
 // the middle of one: each runs to its end under a context of its own, bounded by Timeout.
-func (r *Renewal) Pass(ctx context.Context) error {
+//
+// session is the sweep lock's session (store.WithSweepLock). Each subscription is renewed holding
+// its connection's lock on it, so that the operator API cannot delete the connection in the middle
+// of a renewal: a deletion waits until the renewal is written, and then deregisters what it wrote.
+// A connection whose lock is held (it is being deleted) is skipped and left due, for a later pass.
+func (r *Renewal) Pass(ctx context.Context, session *store.Session) error {
+	if session == nil {
+		return errors.New("worker: a renewal pass runs on the sweep lock's session")
+	}
 	now := r.opts.Now()
 	due, err := r.subs.Due(ctx, now, r.opts.Batch)
 	if err != nil {
@@ -116,17 +125,29 @@ func (r *Renewal) Pass(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		r.renew(ctx, d, now)
+		r.renew(ctx, session, d, now)
 	}
 	return nil
 }
 
 // renew works one due subscription to its end.
-func (r *Renewal) renew(parent context.Context, d hub.Due, now time.Time) {
+func (r *Renewal) renew(parent context.Context, session *store.Session, d hub.Due, now time.Time) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), r.opts.Timeout)
 	defer cancel()
 	log := r.log.With("subscription_id", d.ID, "tenant", d.Tenant.String())
 
+	// The connection's lock first, and the row only then: what is read under the lock is what no
+	// deletion can change until the renewal is written.
+	release, ok, err := session.TryConnectionLock(ctx, d.Tenant, d.Provider)
+	if err != nil {
+		log.Error("could not take a subscription's connection lock to renew it", "error", err)
+		return
+	}
+	if !ok {
+		log.Info("a subscription's connection is being changed, so its renewal waits for a later pass")
+		return
+	}
+	defer release()
 	cur, err := r.subs.ForRenewal(ctx, d.Tenant, d.ID)
 	if errors.Is(err, hub.ErrNoSuchSubscription) {
 		return // deleted since it was found due

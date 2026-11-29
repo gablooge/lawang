@@ -67,13 +67,14 @@ type leasing struct {
 
 	mu        sync.Mutex
 	next      int
-	live      map[string]leased // external id to the registration
-	renewals  []string          // "tenant/external" per Renew, in order
-	lapsed    int               // renewals of a registration that had already lapsed
-	fail      error             // when set, every Renew answers it
-	gone      bool              // when set, every renewal finds the registration deleted
-	block     chan struct{}     // when set, every Renew waits on it
-	removed   []string          // "tenant/external" per Deregister
+	live      map[string]leased           // external id to the registration
+	renewals  []string                    // "tenant/external" per Renew, in order
+	lapsed    int                         // renewals of a registration that had already lapsed
+	fail      error                       // when set, every Renew answers it
+	gone      bool                        // when set, every renewal finds the registration deleted
+	block     chan struct{}               // when set, every Renew waits on it
+	onRenew   func(provider.Subscription) // when set, called at the start of every Renew
+	removed   []string                    // "tenant/external" per Deregister
 	inRenew   atomic.Int32
 	mostAtOne atomic.Int32
 }
@@ -117,8 +118,11 @@ func (l *leasing) Renew(ctx context.Context, s provider.Subscription) (provider.
 		}
 	}
 	l.mu.Lock()
-	block := l.block
+	block, hook := l.block, l.onRenew
 	l.mu.Unlock()
+	if hook != nil {
+		hook(s)
+	}
 	if block != nil {
 		select {
 		case <-block:
@@ -339,6 +343,38 @@ func TestAnExpiringSubscriptionRenewsBeforeItLapses(t *testing.T) {
 
 // Nothing is renewed before it is due, and a registration that does not lapse and has no recheck
 // (a Slack workspace's row) is never handed to the sweep at all.
+// A row that was renewed, or registered again, after Due found it is not renewed a second time:
+// the sweep reads the row again under the connection's lock and leaves one that is no longer due.
+// That is the overlap a lost sweep lock allows (store.WithSweepLock), and an operator's
+// re-registration allows at any time. Here the first renewal of the pass moves the second row on,
+// the way a second sweeper or a completion would.
+func TestARowRenewedSinceItWasFoundDueIsNotRenewedAgain(t *testing.T) {
+	t.Parallel()
+	c := newClock()
+	l := newLeasing(c, 15*time.Minute)
+	e := setupRenewal(t, c, l)
+	first := e.connect(l, tenantA, nil)[0]
+	c.advance(time.Minute)
+	second := e.connect(l, tenantA, nil)[0]
+	var once sync.Once
+	l.mu.Lock()
+	l.onRenew = func(s provider.Subscription) {
+		if s.ID == first.ID {
+			once.Do(func() {
+				testdb.Exec(t, e.tdb.AdminURL, "UPDATE lawang.subscriptions SET renew_at = renew_at + interval '1 day' WHERE id = '"+second.ID+"'")
+			})
+		}
+	}
+	l.mu.Unlock()
+
+	c.advance(46 * time.Minute) // both are due, the first one first
+	e.once()
+	renewals, _, _ := l.snapshot()
+	if len(renewals) != 1 || renewals[0] != string(tenantA)+"/"+first.External {
+		t.Errorf("renewed %v, want only the first: the second was moved on after it was found due", renewals)
+	}
+}
+
 func TestNothingIsRenewedBeforeItIsDue(t *testing.T) {
 	t.Parallel()
 	c := newClock()
@@ -768,7 +804,7 @@ func TestRunSweepsOnItsOwnTickerUntilStopped(t *testing.T) {
 	l := newLeasing(c, 15*time.Minute)
 	e := setupRenewal(t, c, l)
 	var passes atomic.Int32
-	s, err := worker.NewSweeper(e.db, "test", store.SweepRenewal+100, func(context.Context) error {
+	s, err := worker.NewSweeper(e.db, "test", store.SweepRenewal+100, func(context.Context, *store.Session) error {
 		if passes.Add(1) == 2 {
 			panic("in the second pass")
 		}
@@ -852,7 +888,7 @@ func TestNewRenewalAndNewSweeperRefuseWhatCannotWork(t *testing.T) {
 	if _, err := worker.NewRenewal(nil, e.reg, worker.RenewalOptions{}); err == nil {
 		t.Error("NewRenewal accepted no database")
 	}
-	pass := func(context.Context) error { return nil }
+	pass := func(context.Context, *store.Session) error { return nil }
 	if _, err := worker.NewSweeper(e.db, "", store.SweepRenewal, pass, worker.SweepOptions{}); err == nil {
 		t.Error("NewSweeper accepted no name")
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 
@@ -33,6 +34,13 @@ import (
 // Like serve, everything that can refuse to start does so before the first claim: the database
 // and its preflight, the vault and its key, the provider registry and the drain's options.
 func runWorker(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	// ClickUp is always served, and its renewal (B19) updates every webhook to point at the public
+	// URL once a day: with none, every recheck would fail and a deleted webhook would never come
+	// back, and with another value than serve's, the recheck would repoint the webhooks there. The
+	// first can be refused here; the second only documented (LAWANG_PUBLIC_BASE_URL).
+	if cfg.PublicBaseURL == "" {
+		return errors.New("LAWANG_PUBLIC_BASE_URL: required by the worker, whose renewal sweep points every ClickUp webhook at it; set it to serve's value")
+	}
 	db, err := store.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err

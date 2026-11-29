@@ -76,7 +76,12 @@ turn. The lock is held on a connection taken out of the pool (`Hijack`) for the 
 and closed afterwards, so:
 
 - **a crashed holder releases it**, because Postgres releases a session's locks when the session
-  ends, and a killed process, a lost network or a terminated backend all end it;
+  ends, and a killed process or a terminated backend ends it at once. **A partitioned holder** (the
+  socket stays open, no packet arrives) does not end its session by itself: the server would keep
+  it, and the lock, until its own TCP keepalive gave up, which on Linux defaults is about two hours.
+  So the lock's session is given an `idle_session_timeout` of three lock checks (15 seconds by
+  default), and the holder pings it every check: a holder the server stops hearing from loses the
+  lock within three checks (added in round 1 of the review of #95);
 - **no transaction is open across the pass**, so a long pass holds no snapshot and no vacuum back
   (principle 6), and the per-subscription work runs in short transactions of its own;
 - **a session lock never returns to the pool**, where whatever borrowed that connection next would
@@ -89,29 +94,47 @@ sweep can wait for, or be waited for by, an ordering-key lock, an entity lock or
 whatever the values. `TestASweepLockNeverMeetsAOneKeyLock` takes a one-key lock on exactly the 64
 bits of the sweep's two keys and shows both run.
 
-**A lock can be lost while its pass runs** (the connection dies and another replica takes the
-lock). The holder pings its lock connection every five seconds and cancels its pass with
-`store.ErrSweepLockLost` when a ping fails; the pass stops between two subscriptions and never in
-the middle of one. That narrows the overlap to one subscription's work and does not close it, so
-every step of a renewal is safe to do twice (decision 4).
+**A lock can be lost while its pass runs** (the connection dies, or goes quiet, and another
+replica takes the lock). The holder pings its lock connection every check (five seconds), gives
+each ping one check to answer, and cancels its pass with `store.ErrSweepLockLost` when a ping fails
+or does not answer, so it finds out within two checks (ten seconds). The pass stops between two
+subscriptions and never in the middle of one. That narrows the overlap to one subscription's work
+and does not close it, so every step of a renewal is safe to do twice (decision 4).
+`TestAPartitionedHolderIsToldAndItsLockReleased` holds both bounds with a proxy that stops
+forwarding.
 
-### 4. A renewal is read and written under its own tenant, and written only over what it renewed
+### 4. A renewal holds its connection's lock, is read and written under its own tenant, and is written only over what it renewed
 
 The pass finds what is due across tenants as `lawang_worker`, which migration 00009 lets read
-three columns of `subscriptions` (`id`, `tenant_id`, `renew_at`) and nothing else: never the
-secret, the resource or the delivery keys. Each subscription is then read bound to its tenant,
+four columns of `subscriptions` (`id`, `tenant_id`, `provider`, `renew_at`) and nothing else:
+never the secret, the resource or the delivery keys. Each subscription is then read bound to its tenant,
 handed to its provider's `Renew`, and written back bound to that tenant. **`Renew` reads the
 credential of the tenant on the row it was handed, and nothing in the sweep reads a credential
 itself.** `TestEachSubscriptionIsRenewedWithItsOwnTenantsCredential` holds that with two tenants
 and a fake ClickUp that updates a webhook only for the token that created it.
 
-The write (`hub.Subscriptions.Renewed`) matches only while the row still records the registration
-that was renewed (its `external_id`). A row deleted meanwhile, or registered again by the operator
-API, is left as it is, and a registration the renewal created is deregistered again, as the row's
-tenant and provider whatever the registrar labelled it (ADR 17's rule for the undo). So **a
-renewal racing a deletion never brings a connection back**, and never leaves a webhook posting
-deliveries no row records. A renewal labelled with another tenant, provider or resource is refused
-and undone the same way.
+**A renewal and a deletion of one connection never interleave.** The operator API deletes a
+connection by deregistering each webhook at the provider and then deleting its row, so a renewal
+that ran between the two (as the first version of this item allowed) found the webhook gone,
+created a new one, and recorded it on a row the deletion then deleted, leaving a webhook posting
+with no row and, once the credential was revoked, no way to deregister it. The round 1 review of
+#95 reproduced it. So both sides take one lock per connection, a two-key advisory lock keyed by
+the tenant and the provider (class "LWCN", `store.ConnectionKey`): the deletion waits for it
+(`store.DB.WithConnectionLock`, around the whole of `DELETE /v1/connections/{provider}`), and the
+sweep tries it on its own lock's session before it reads the row and skips the subscription,
+leaving it due, when a deletion holds it (`store.Session.TryConnectionLock`). A renewal in flight
+is therefore written before the deletion reads what to deregister, and the deletion deregisters
+what the renewal wrote; a renewal never starts while a deletion runs. Both orders are tests in
+`internal/operator` (`TestARenewalDuringADeletionWaitsAndNothingIsLeftAtClickUp`,
+`TestADeletionDuringARenewalWaitsAndRemovesWhatTheRenewalMade`), through the API and the sweep
+over one database and the strict fake ClickUp.
+
+The write (`hub.Subscriptions.Renewed`) also matches only while the row still records the
+registration that was renewed (its `external_id`), which covers what the lock does not: a
+completion that registered the row again meanwhile (see "What this item deliberately does not
+do"). Such a row is left as it is, and a registration the renewal created is deregistered again,
+as the row's tenant and provider whatever the registrar labelled it (ADR 17's rule for the undo).
+A renewal labelled with another tenant, provider or resource is refused and undone the same way.
 
 ### 5. A renewal that finds its registration gone registers it again, inside Renew
 
@@ -162,11 +185,13 @@ deployment with no signing secret can register no Slack workspace anyway.
 ## What this item deliberately does not do
 
 - **No renewal for Slack**, for the reason in decision 1.
-- **Completing and renewing are not serialized across processes.** The sweep's conditional write
-  keeps a renewal from overwriting a newer registration or resurrecting a deleted one, but a
+- **Completing and renewing are not serialized across processes.** Deleting is (decision 4), and
+  the sweep's conditional write keeps a renewal from overwriting a newer registration, but a
   renewal and a completion that both create a ClickUp webhook for one workspace at the same moment
-  can still leave one of the two unrecorded, which is the same class of race as #75 (two
-  completions on two replicas) and belongs with it.
+  can still leave one of the two unrecorded. That webhook's deliveries fail verification against
+  the row's secret, so it leaks a webhook and no data. It is the same class of race as #75 (two
+  completions on two replicas), and taking the connection lock of decision 4 around a completion
+  as well is the natural fix there.
 - **No health endpoint.** `renewal_failures` and `expires_at` are what B20's
   `/v1/subscriptions/health` reports from.
 - **Existing ClickUp rows have no recheck** until their connection is completed again, because the
@@ -176,8 +201,11 @@ deployment with no signing secret can register no Slack workspace anyway.
 
 ## Consequences
 
-- `lawang_worker` reads a second table, three columns of it, and the design tests name the grant
+- `lawang_worker` reads a second table, four columns of it, and the design tests name the grant
   and the policy.
+- The worker reads `LAWANG_PUBLIC_BASE_URL` too, and refuses to start without it, because the
+  ClickUp recheck points every webhook at it; it must be serve's value exactly, or the recheck
+  repoints the webhooks.
 - A sweep pass costs one database connection beyond `pool_max_conns` while it runs.
 - The next cluster-wide sweep (reconciliation, retention, dead-letter re-resolution) is a
   `store.SweepLock` constant and a pass function.

@@ -412,7 +412,8 @@ itself. Each module keeps 63 bits, and a collision within a module is a wait and
 deadlock. **Sweeps are outside this namespace altogether** (B19, ADR 20 decision 3): their
 election lock is the two-key form, `pg_try_advisory_lock(int4, int4)`, which Postgres keeps in a
 key space that does not overlap the one-key form's, so a sweep can never wait for an ordering key
-or an entity, whatever the values. Nothing in the drain holds both today, since step 6 takes only entity locks and step
+or an entity, whatever the values (nor can the connection lock a renewal and a deletion share,
+which is in the same two-key space under a class of its own, ADR 20 decision 4). Nothing in the drain holds both today, since step 6 takes only entity locks and step
 7 only the ordering key's, but the rule is written down because the two orders deadlock against
 each other and nothing in either module would show it.
 
@@ -1380,15 +1381,20 @@ The worker runs each concern as its own goroutine under one cancellable context:
   afterwards, so it is released however the pass ends, a killed process included, no transaction
   is open while the pass runs, and the lock never goes back into the pool on an idle connection. It
   costs one connection beyond `pool_max_conns` while a pass runs. The holder pings that connection
-  every five seconds and cancels the pass with `store.ErrSweepLockLost` when it stops answering,
-  because another replica may hold the lock by then; a pass stops between two units of work and
-  never in the middle of one, so a lost lock narrows the overlap to one unit, and every unit is
-  safe to do twice.
+  every five seconds, gives each ping five seconds, and cancels the pass with
+  `store.ErrSweepLockLost` when it fails or does not answer, so it knows within ten seconds;
+  the server ends a lock session it has not heard from for fifteen (`idle_session_timeout`), so a
+  partitioned holder's lock is free again within that rather than after the TCP keepalive's two
+  hours. A pass stops between two units of work and never in the middle of one, so a lost lock
+  narrows the overlap to one unit, and every unit is safe to do twice.
 - **The renewal sweep** (B19) finds the subscriptions whose `renew_at` has passed by its own
-  clock (`worker.RenewalOptions.Now`), across tenants as `lawang_worker`, which may read three
+  clock (`worker.RenewalOptions.Now`), across tenants as `lawang_worker`, which may read four
   columns of `subscriptions` and never the secret. Each is then read, renewed and written under its
-  own tenant: `Renew` reads that tenant's credential and no other, and the write matches only
-  while the row still records the registration renewed, so a renewal racing a deletion or a
+  own tenant, holding its connection's lock (a two-key advisory lock keyed by tenant and provider,
+  taken on the sweep's own session): `DELETE /v1/connections/{provider}` waits for that lock, so a
+  renewal and a deletion of one connection never interleave, and a connection being deleted is
+  skipped and left due. `Renew` reads that tenant's credential and no other, and the write matches
+  only while the row still records the registration renewed, so a renewal racing a
   re-registration is left unwritten and what it created is deregistered again, as the row's tenant.
   A renewal that fails is retried after a minute, doubling to an hour; nothing is removed for
   failing.
@@ -1466,7 +1472,8 @@ Each of these came from a real defect or a near miss in the Python predecessor.
 | Accept path out of time (a saturated pool, a slow database) | retryable | 503 with a `Retry-After`, nothing stored |
 | A renewal fails (the provider is down, a token it refuses, a registrar that panics or returns a renewal for another tenant) | retryable | counted on the row (`renewal_failures`) and retried after a minute, doubling to an hour; logged, with `lapsed=true` once the registration has expired; never removed for failing |
 | The provider has deleted a registration (ClickUp answers 404 to the renewal's update) | recoverable | `Renew` registers it again for the row's resource, and the sweep writes the new id and secret over the row, which keeps its own id |
-| A renewal races a deletion or a re-registration of its row | superseded | the row is left as it now is; whatever the renewal created is deregistered again, as the row's tenant and provider |
+| A renewal and a deletion of one connection at once | serialized | the connection's lock: the deletion waits for a renewal in flight and deregisters what it wrote; a renewal does not start during a deletion, and is left due |
+| A renewal races a re-registration of its row | superseded | the row is left as it now is; whatever the renewal created is deregistered again, as the row's tenant and provider |
 | A second tenant connects a Slack workspace another tenant holds | refused | 409 at `/v1` (`hub.ErrWorkspaceHeld`), nothing written, the refused credential not kept |
 
 ---

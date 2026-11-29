@@ -36,14 +36,15 @@ type Sweeper struct {
 	db    *store.DB
 	name  string
 	lock  store.SweepLock
-	pass  func(context.Context) error
+	pass  func(context.Context, *store.Session) error
 	every time.Duration
 	check time.Duration
 	log   *slog.Logger
 }
 
-// NewSweeper returns a Sweeper that runs pass under lock. name is for the log only.
-func NewSweeper(db *store.DB, name string, lock store.SweepLock, pass func(context.Context) error, opts SweepOptions) (*Sweeper, error) {
+// NewSweeper returns a Sweeper that runs pass under lock. name is for the log only. pass is handed
+// the session the lock is held on, so that it can take a connection's lock on it as well.
+func NewSweeper(db *store.DB, name string, lock store.SweepLock, pass func(context.Context, *store.Session) error, opts SweepOptions) (*Sweeper, error) {
 	if db == nil || pass == nil || name == "" {
 		return nil, errors.New("worker: a sweeper needs a database, a name and a pass")
 	}
@@ -68,14 +69,14 @@ func NewSweeper(db *store.DB, name string, lock store.SweepLock, pass func(conte
 // A panic in the pass is recovered and returned as an error, so that it does not take the worker
 // down with it, and the lock is released all the same.
 func (s *Sweeper) Once(ctx context.Context) (ran bool, err error) {
-	return s.db.WithSweepLock(ctx, s.lock, s.check, func(ctx context.Context) (err error) {
+	return s.db.WithSweepLock(ctx, s.lock, s.check, func(ctx context.Context, session *store.Session) (err error) {
 		defer func() {
 			if r := recover(); r != nil {
 				// The value and not the stack: a stack is where a secret in an argument is printed.
 				err = fmt.Errorf("worker: the %s sweep panicked: %v", s.name, r)
 			}
 		}()
-		return s.pass(ctx)
+		return s.pass(ctx, session)
 	})
 }
 

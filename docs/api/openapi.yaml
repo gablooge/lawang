@@ -249,6 +249,14 @@ paths:
         removed left in place, the credential included, so the same request can be repeated: 400
         when the provider refused the stored credential (complete the connection again with one
         that works, then delete), 502 when the provider did not answer as it should.
+
+        A deletion waits for a renewal of the connection's subscriptions that is in flight (the
+        worker's renewal sweep), and deregisters what that renewal wrote.
+
+        **Slack: uninstall the app from the workspace as well.** Lawang registers nothing per
+        workspace at Slack, so nothing is deregistered there: the deployment's Slack app keeps
+        sending the workspace's events until it is uninstalled from it, and each of them is parked
+        as unowned.
       responses:
         '200':
           description: The connection is gone, and nothing is registered for it at the provider.

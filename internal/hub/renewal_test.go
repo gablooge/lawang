@@ -88,7 +88,8 @@ func TestDueIsWhatHasFallenDueAcrossTenants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []hub.Due{{ID: b.ID, Tenant: tenantB}, {ID: a.ID, Tenant: tenantA}, {ID: exact.ID, Tenant: tenantA}}
+	want := []hub.Due{{ID: b.ID, Tenant: tenantB, Provider: fake.DefaultKey}, {ID: a.ID, Tenant: tenantA, Provider: fake.DefaultKey},
+		{ID: exact.ID, Tenant: tenantA, Provider: fake.DefaultKey}}
 	if len(got) != len(want) {
 		t.Fatalf("Due = %+v, want %+v", got, want)
 	}

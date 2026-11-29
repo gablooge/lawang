@@ -750,7 +750,7 @@ func TestEveryPolicySaysWhatTheDesignSaysItSays(t *testing.T) {
 		"subscriptions/tenant_isolation": {"*", "public", byTenantID, byTenantID, "migration 00003"},
 		"subscriptions/resolver_read":    {"r", "lawang_resolver", "true", "", "deriving the tenant is the resolver's whole job (migration 00003)"},
 		"subscriptions/worker_renewal_select": {"r", "lawang_worker", "true", "",
-			"the renewal sweep finds what is due across tenants, three columns, read only, and works each " +
+			"the renewal sweep finds what is due across tenants, four columns, read only, and works each " +
 				"subscription under its own tenant (migration 00009, ADR 20)"},
 		"record_ledger/tenant_isolation": {"*", "public", byTenantID, byTenantID, "the supersede chain is per tenant (migration 00004)"},
 		"redaction_map/tenant_isolation": {"*", "public", byTenantID, byTenantID, "personal data by construction (migration 00004)"},
@@ -854,8 +854,8 @@ func TestHelperRolesHoldOnlyTheGrantsTheDesignNames(t *testing.T) {
 			"read only (migration 00008, ADR 17)",
 		"lawang_worker/outbox/SELECT": "the worker claims and leases rows (migration 00002)",
 		"lawang_worker/outbox/UPDATE": "attempts, lease_until and lease_token (migration 00002)",
-		"lawang_worker/subscriptions/SELECT": "the renewal sweep finds what is due across tenants: id, tenant_id and " +
-			"renew_at, read only, never the secret (migration 00009, ADR 20)",
+		"lawang_worker/subscriptions/SELECT": "the renewal sweep finds what is due across tenants: id, tenant_id, " +
+			"provider and renew_at, read only, never the secret (migration 00009, ADR 20)",
 	}
 
 	db := open(t, "")
@@ -931,7 +931,7 @@ func TestHelperRolesReachOnlyTheColumnsTheDesignNames(t *testing.T) {
 		{"lawang_worker", "outbox", "SELECT", []string{"id", "seq", "tenant_id", "is_head", "attempts", "due_at"}},
 		{"lawang_worker", "outbox", "UPDATE", []string{"attempts", "lease_until", "lease_token"}},
 		// Finding the subscriptions the renewal sweep is due to renew (migration 00009, ADR 20).
-		{"lawang_worker", "subscriptions", "SELECT", []string{"id", "tenant_id", "renew_at"}},
+		{"lawang_worker", "subscriptions", "SELECT", []string{"id", "tenant_id", "provider", "renew_at"}},
 	} {
 		for _, c := range g.columns {
 			allowed[g.role+"/"+g.table+"."+c+"/"+g.priv] = true

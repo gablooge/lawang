@@ -4,8 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/gablooge/lawang/internal/tenancy"
 )
 
 // SweepLock names one cluster-wide sweep: the work that exactly one replica may run at a time,
@@ -21,28 +27,85 @@ const (
 	SweepRenewal SweepLock = 1
 )
 
-// sweepLockClass is the first half of every sweep's advisory lock key.
+// sweepLockClass is the first half of every sweep's advisory lock key, and connectionLockClass
+// the first half of every connection's (WithConnectionLock).
 //
-// Sweeps take the TWO-key form, pg_try_advisory_lock(int4, int4), on purpose. The one-key form,
+// Both take the TWO-key form, pg_try_advisory_lock(int4, int4), on purpose. The one-key form,
 // pg_advisory_xact_lock(bigint), is where internal/outbox and internal/pipeline take their locks
 // and split the 64 bits between them (architecture 3.2, "One namespace, one order"), and goose
 // takes its migration lock there too. Postgres keeps the two forms in key spaces that do not
 // overlap (the documentation says so in as many words, and pg_locks tells them apart by objsubid),
 // so no value chosen here can ever wait for, or be waited for by, an ordering-key lock, an entity
-// lock or a migration. TestASweepLockNeverMeetsAOneKeyLock holds that. The class keeps sweeps
-// apart from any two-key lock a later module takes: it spells "LWSW".
-const sweepLockClass int32 = 0x4c575357
+// lock or a migration. TestASweepLockNeverMeetsAOneKeyLock holds that. The classes keep the two
+// kinds apart from each other and from any two-key lock a later module takes: they spell "LWSW"
+// and "LWCN".
+const (
+	sweepLockClass      int32 = 0x4c575357
+	connectionLockClass int32 = 0x4c57434e
+)
 
-// DefaultSweepLockCheck is how often a held sweep lock is checked. A lock lives as long as its
-// connection, so a connection that dies (the server restarted, a proxy cut it, the process
-// was partitioned from the database) releases it, and another replica can take it while this one
-// is still running its pass. The check is how this one finds out: within this long, the context
-// the pass runs on is cancelled with ErrSweepLockLost.
+// DefaultSweepLockCheck is how often a held session lock is checked when the caller passes zero.
+//
+// A session lock lives as long as its session, and the two ends of a session can disagree about
+// whether it is alive:
+//
+//   - The holder finds out that its connection stopped answering within twice this: the next
+//     ping starts at most one check after the connection went quiet, and is given one check to
+//     answer. Its work is then cancelled with ErrSweepLockLost.
+//   - The server releases the lock of a holder it no longer hears from within three times this,
+//     because the lock's session is given an idle_session_timeout of three checks and the holder
+//     pings every check. Without that, a partitioned holder's session (packets dropped, the socket
+//     still open) would keep the lock until the server's own TCP keepalive gave up, which on
+//     Linux defaults is about two hours. TestAPartitionedHolderIsToldAndItsLockReleased holds
+//     both bounds with a proxy that stops forwarding.
+//
+// A dead connection (the backend terminated, the process killed) is faster than either: the
+// server releases the lock as the session ends, and the holder's next ping fails at once.
 const DefaultSweepLockCheck = 5 * time.Second
 
 // ErrSweepLockLost is the cause of the cancelled context a sweep's pass sees when the connection
 // holding its lock stopped answering. Another replica may be running the same sweep by then.
 var ErrSweepLockLost = errors.New("store: the sweep lock was lost")
+
+// Session is the connection a held session lock lives on, as a running pass sees it: it can take
+// further locks on the same session, which are released with it (TryConnectionLock).
+type Session struct {
+	mu   sync.Mutex
+	conn *pgx.Conn
+}
+
+// ConnectionKey is the second half of the advisory lock key of one tenant's connection to one
+// provider: a 32-bit FNV-1a of the tenant and the provider key. Two connections whose keys collide
+// only wait for each other, which costs a moment and changes no answer.
+func ConnectionKey(t tenancy.ID, provider string) int32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(t.String() + "\x1f" + provider))
+	return int32(h.Sum32()) //nolint:gosec // G115: a hash, any 32 bits will do, and the wrap is the point
+}
+
+// TryConnectionLock takes the lock of one tenant's connection to one provider on this session,
+// unless another session holds it, and returns how to release it. While it is held, the operator
+// API cannot delete that connection (WithConnectionLock waits for it), which is what keeps a
+// renewal and a deletion of one connection from interleaving (ADR 20, decision 4). A lock the
+// release fails to give back is released with the session at the end of the pass.
+func (s *Session) TryConnectionLock(ctx context.Context, t tenancy.ID, provider string) (release func(), ok bool, err error) {
+	key := ConnectionKey(t, provider)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1::int4, $2::int4)", connectionLockClass, key).Scan(&ok); err != nil {
+		return nil, false, fmt.Errorf("store: connection lock: %w", scrub(ctx, err))
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	return func() {
+		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		_, _ = s.conn.Exec(uctx, "SELECT pg_advisory_unlock($1::int4, $2::int4)", connectionLockClass, key)
+	}, true, nil
+}
 
 // WithSweepLock runs fn only if no other process holds lock, and reports whether it ran. A lock
 // that is taken is not an error: it is another replica doing the work, and the caller waits for
@@ -53,27 +116,47 @@ var ErrSweepLockLost = errors.New("store: the sweep lock was lost")
 //
 //   - It is released however the pass ends: on return, on a panic in fn (the deferred close runs),
 //     and when the process dies, because Postgres releases a session's locks when the session
-//     ends. A crashed holder never keeps a sweep from running.
-//   - No transaction is held while fn runs. The lock's connection only holds the lock, so a long
+//     ends. A crashed holder never keeps a sweep from running, and a partitioned one keeps it for
+//     at most three checks (DefaultSweepLockCheck says how).
+//   - No transaction is held while fn runs. The lock's connection only holds locks, so a long
 //     pass keeps no snapshot open and holds back no vacuum (architecture principle 6), and fn does
 //     its database work in transactions of its own, on the pool.
 //   - The connection is never handed back to the pool. A session lock left on a pooled connection
 //     would be held, unseen, by whatever borrowed that connection next. The pool may open another
 //     connection meanwhile, so a pass costs one connection beyond pool_max_conns while it runs.
 //
-// While fn runs the connection is pinged every check (DefaultSweepLockCheck when zero). When a
-// ping fails the lock may already be someone else's, so fn's context is cancelled with
-// ErrSweepLockLost (context.Cause tells it from a shutdown). fn must therefore stop between units
-// of work when its context is done, and must not leave a unit half done when it is: the lock
-// narrows the window in which two replicas overlap to one unit of work, and does not close it.
-// What a unit does must stay correct if it is ever done twice.
-func (db *DB) WithSweepLock(ctx context.Context, lock SweepLock, check time.Duration, fn func(ctx context.Context) error) (bool, error) {
+// fn is handed the Session, so that it can take a connection's lock beside the sweep's on the same
+// session. While fn runs the connection is pinged every check (DefaultSweepLockCheck when zero).
+// When a ping fails or does not answer within check, the lock may already be someone else's, so
+// fn's context is cancelled with ErrSweepLockLost (context.Cause tells it from a shutdown). fn must
+// therefore stop between units of work when its context is done, and must not leave a unit half
+// done when it is: the lock narrows the window in which two replicas overlap to one unit of work,
+// and does not close it. What a unit does must stay correct if it is ever done twice.
+func (db *DB) WithSweepLock(ctx context.Context, lock SweepLock, check time.Duration, fn func(ctx context.Context, s *Session) error) (bool, error) {
+	return db.holdSessionLock(ctx, sweepLockClass, int32(lock), false, check, fn)
+}
+
+// WithConnectionLock runs fn holding the lock of one tenant's connection to one provider, waiting
+// for it as long as ctx allows. The operator API takes it around deleting a connection, so that a
+// renewal of one of its subscriptions (which takes it with TryConnectionLock) is either finished
+// before the deletion reads what to deregister, or never starts. It is held on a session of its own
+// and checked like a sweep's (DefaultSweepLockCheck); fn's context is cancelled with
+// ErrSweepLockLost if that session stops answering.
+func (db *DB) WithConnectionLock(ctx context.Context, t tenancy.ID, provider string, fn func(ctx context.Context) error) error {
+	_, err := db.holdSessionLock(ctx, connectionLockClass, ConnectionKey(t, provider), true, 0,
+		func(ctx context.Context, _ *Session) error { return fn(ctx) })
+	return err
+}
+
+// holdSessionLock takes the two-key advisory lock (class, key) on a session of its own, waiting
+// for it or not, and runs fn holding it, as WithSweepLock describes.
+func (db *DB) holdSessionLock(ctx context.Context, class, key int32, wait bool, check time.Duration, fn func(context.Context, *Session) error) (bool, error) {
 	if check <= 0 {
 		check = DefaultSweepLockCheck
 	}
 	pooled, err := db.pool.Acquire(ctx)
 	if err != nil {
-		return false, fmt.Errorf("store: sweep lock: %w", scrub(ctx, err))
+		return false, fmt.Errorf("store: session lock: %w", scrub(ctx, err))
 	}
 	conn := pooled.Hijack()
 	defer func() {
@@ -84,14 +167,27 @@ func (db *DB) WithSweepLock(ctx context.Context, lock SweepLock, check time.Dura
 		_ = conn.Close(cctx)
 	}()
 
-	var got bool
-	if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1::int4, $2::int4)", sweepLockClass, int32(lock)).Scan(&got); err != nil {
-		return false, fmt.Errorf("store: sweep lock: %w", scrub(ctx, err))
+	// The server's half of the bound: a session the holder stops pinging is ended by the server
+	// after three checks, and its locks with it. Set before the lock is taken, so that no moment
+	// exists in which the lock is held by a session with no such bound.
+	timeout := strconv.FormatInt((3 * check).Milliseconds(), 10)
+	if _, err := conn.Exec(ctx, "SELECT set_config('idle_session_timeout', $1, false)", timeout); err != nil {
+		return false, fmt.Errorf("store: session lock: %w", scrub(ctx, err))
+	}
+	got := true
+	if wait {
+		_, err = conn.Exec(ctx, "SELECT pg_advisory_lock($1::int4, $2::int4)", class, key)
+	} else {
+		err = conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1::int4, $2::int4)", class, key).Scan(&got)
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: session lock: %w", scrub(ctx, err))
 	}
 	if !got {
 		return false, nil
 	}
 
+	session := &Session{conn: conn}
 	pass, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stop := make(chan struct{})
@@ -106,8 +202,12 @@ func (db *DB) WithSweepLock(ctx context.Context, lock SweepLock, check time.Dura
 			case <-pass.Done():
 				return
 			case <-ticker.C:
+				// Bounded by check: a ping that does not come back is a session that may already
+				// have lost the lock, just as one that fails is.
 				pctx, pcancel := context.WithTimeout(pass, check)
+				session.mu.Lock()
 				err := conn.Ping(pctx)
+				session.mu.Unlock()
 				pcancel()
 				if err != nil && pass.Err() == nil {
 					cancel(ErrSweepLockLost)
@@ -116,7 +216,7 @@ func (db *DB) WithSweepLock(ctx context.Context, lock SweepLock, check time.Dura
 			}
 		}
 	})
-	err = fn(pass)
+	err = fn(pass, session)
 	close(stop)
 	wg.Wait()
 	if errors.Is(context.Cause(pass), ErrSweepLockLost) && !errors.Is(err, ErrSweepLockLost) {
@@ -128,10 +228,12 @@ func (db *DB) WithSweepLock(ctx context.Context, lock SweepLock, check time.Dura
 		}
 	}
 
-	// Released at once rather than when the close reaches the server. An error here changes
-	// nothing: the deferred close releases it anyway.
+	// Released at once rather than when the close reaches the server, so that the next holder
+	// does not wait on the backend's exit. An error here changes nothing: the deferred close
+	// releases it anyway. pg_advisory_unlock_all also releases any connection lock fn took and
+	// did not give back.
 	uctx, ucancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer ucancel()
-	_, _ = conn.Exec(uctx, "SELECT pg_advisory_unlock($1::int4, $2::int4)", sweepLockClass, int32(lock))
+	_, _ = conn.Exec(uctx, "SELECT pg_advisory_unlock_all()")
 	return true, err
 }

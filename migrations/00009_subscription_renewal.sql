@@ -29,12 +29,13 @@ ALTER TABLE subscriptions
 CREATE INDEX subscriptions_renew_due ON subscriptions (renew_at) WHERE renew_at IS NOT NULL;
 
 -- The sweep finds what is due across tenants, so it runs that one query as lawang_worker, the role
--- that already claims outbox rows across tenants. It sees three columns and nothing else: never
--- the secret, the resource or the delivery keys. Each subscription it finds is then worked in a
+-- that already claims outbox rows across tenants. It sees four columns and nothing else: never
+-- the secret, the resource or the delivery keys. The provider is among them because the sweep
+-- takes the connection's lock, which is keyed by tenant and provider, before it reads the row. Each subscription it finds is then worked in a
 -- transaction of its own, bound to that subscription's tenant, as the application role
 -- (store.RoleTx says why the two are never one transaction).
 CREATE POLICY worker_renewal_select ON subscriptions FOR SELECT TO lawang_worker USING (true);
-GRANT SELECT (id, tenant_id, renew_at) ON subscriptions TO lawang_worker;
+GRANT SELECT (id, tenant_id, provider, renew_at) ON subscriptions TO lawang_worker;
 
 -- One Slack workspace is one tenant's, across the whole deployment.
 --
@@ -52,7 +53,7 @@ CREATE UNIQUE INDEX subscriptions_one_tenant_per_slack_workspace
 
 -- +goose Down
 DROP INDEX subscriptions_one_tenant_per_slack_workspace;
-REVOKE SELECT (id, tenant_id, renew_at) ON subscriptions FROM lawang_worker;
+REVOKE SELECT (id, tenant_id, provider, renew_at) ON subscriptions FROM lawang_worker;
 DROP POLICY worker_renewal_select ON subscriptions;
 DROP INDEX subscriptions_renew_due;
 ALTER TABLE subscriptions

@@ -157,7 +157,7 @@ func (q *Queries) DeleteSubscription(ctx context.Context, arg DeleteSubscription
 }
 
 const dueSubscriptions = `-- name: DueSubscriptions :many
-SELECT id, tenant_id
+SELECT id, tenant_id, provider
   FROM subscriptions
  WHERE renew_at <= $1::timestamptz
  ORDER BY renew_at
@@ -172,11 +172,13 @@ type DueSubscriptionsParams struct {
 type DueSubscriptionsRow struct {
 	ID       string
 	TenantID string
+	Provider string
 }
 
 // The subscriptions whose renewal is due, across tenants, for the renewal sweep (B19, ADR 20). It
-// runs as lawang_worker, which may read these three columns of this table and nothing else, so it
-// returns which subscription and whose, and the sweep reads the rest bound to that tenant.
+// runs as lawang_worker, which may read these four columns of this table and nothing else, so it
+// returns which subscription, whose and at which provider (the connection's lock is keyed by the
+// last two), and the sweep reads the rest bound to that tenant.
 //
 // @now is the sweep's own clock and never the server's, so a test can move it. The partial index
 // subscriptions_renew_due serves both the predicate and the order, and the limit bounds one pass.
@@ -189,7 +191,7 @@ func (q *Queries) DueSubscriptions(ctx context.Context, arg DueSubscriptionsPara
 	var items []DueSubscriptionsRow
 	for rows.Next() {
 		var i DueSubscriptionsRow
-		if err := rows.Scan(&i.ID, &i.TenantID); err != nil {
+		if err := rows.Scan(&i.ID, &i.TenantID, &i.Provider); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

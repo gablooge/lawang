@@ -19,11 +19,13 @@ import (
 // and works each subscription under its own tenant (store.RoleTx says why those are never one
 // transaction).
 
-// Due is one subscription the renewal sweep is due to renew: which one, and whose. It carries
-// nothing else, because the role that finds it may read nothing else.
+// Due is one subscription the renewal sweep is due to renew: which one, whose, and at which
+// provider, which is what the connection's lock is keyed by. It carries nothing else, because the
+// role that finds it may read nothing else.
 type Due struct {
-	ID     string
-	Tenant tenancy.ID
+	ID       string
+	Tenant   tenancy.ID
+	Provider string
 }
 
 // ErrUnreadableTenant reports a due subscription whose tenant column does not hold a tenant id.
@@ -32,8 +34,8 @@ type Due struct {
 var ErrUnreadableTenant = errors.New("hub: a due subscription's tenant is not a tenant id")
 
 // Due returns up to limit subscriptions whose renewal is due at now, across tenants, oldest due
-// first. It runs as lawang_worker, which may read the id, the tenant and the renewal time of a
-// subscription and nothing else (migration 00009). now is the caller's clock, never the server's.
+// first. It runs as lawang_worker, which may read the id, the tenant, the provider and the renewal
+// time of a subscription and nothing else (migration 00009). now is the caller's clock, never the server's.
 func (s *Subscriptions) Due(ctx context.Context, now time.Time, limit int) ([]Due, error) {
 	if limit <= 0 || limit > MaxListed {
 		return nil, fmt.Errorf("hub: due subscriptions: the limit must be 1 to %d", MaxListed)
@@ -51,7 +53,7 @@ func (s *Subscriptions) Due(ctx context.Context, now time.Time, limit int) ([]Du
 			if err != nil {
 				return ErrUnreadableTenant
 			}
-			out = append(out, Due{ID: r.ID, Tenant: t})
+			out = append(out, Due{ID: r.ID, Tenant: t, Provider: r.Provider})
 		}
 		return nil
 	})

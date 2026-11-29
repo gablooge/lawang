@@ -70,7 +70,7 @@ func TestTwoReplicasNeverRunTheSameSweepAtOnce(t *testing.T) {
 	for i, db := range dbs {
 		wg.Go(func() {
 			for time.Now().Before(deadline) {
-				_, err := db.WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context) error {
+				_, err := db.WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context, *store.Session) error {
 					n := running.Add(1)
 					for {
 						m := most.Load()
@@ -114,7 +114,7 @@ func TestATakenSweepLockSkipsThePassAndIsReleasedAfterwards(t *testing.T) {
 	holding, release := make(chan struct{}), make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		_, err := dbs[0].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context) error {
+		_, err := dbs[0].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context, *store.Session) error {
 			close(holding)
 			<-release
 			return nil
@@ -123,14 +123,14 @@ func TestATakenSweepLockSkipsThePassAndIsReleasedAfterwards(t *testing.T) {
 	}()
 	<-holding
 
-	ran, err := dbs[1].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context) error {
+	ran, err := dbs[1].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context, *store.Session) error {
 		t.Error("the pass ran while another replica held the lock")
 		return nil
 	})
 	if ran || err != nil {
 		t.Errorf("WithSweepLock while held = %v, %v, want false, nil", ran, err)
 	}
-	other, err := dbs[1].WithSweepLock(ctx, store.SweepRenewal+1, 0, func(context.Context) error { return nil })
+	other, err := dbs[1].WithSweepLock(ctx, store.SweepRenewal+1, 0, func(context.Context, *store.Session) error { return nil })
 	if !other || err != nil {
 		t.Errorf("another sweep while this one is held = %v, %v, want it to run", other, err)
 	}
@@ -145,7 +145,7 @@ func TestATakenSweepLockSkipsThePassAndIsReleasedAfterwards(t *testing.T) {
 	if n := sweepLocksHeld(ctx, t, tdb.AdminURL, store.SweepRenewal); n != 0 {
 		t.Errorf("%d sweep locks held after the pass returned, want 0", n)
 	}
-	ran, err = dbs[1].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context) error { return nil })
+	ran, err = dbs[1].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context, *store.Session) error { return nil })
 	if !ran || err != nil {
 		t.Errorf("WithSweepLock after the release = %v, %v, want it to run", ran, err)
 	}
@@ -156,7 +156,7 @@ func TestASweepThatFailsOrPanicsReleasesTheLock(t *testing.T) {
 	dbs, tdb := replicas(t, 2)
 	ctx := testCtx(t)
 	boom := errors.New("the pass failed")
-	ran, err := dbs[0].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context) error { return boom })
+	ran, err := dbs[0].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context, *store.Session) error { return boom })
 	if !ran || !errors.Is(err, boom) {
 		t.Errorf("a failing pass = %v, %v, want true and its error", ran, err)
 	}
@@ -166,12 +166,12 @@ func TestASweepThatFailsOrPanicsReleasesTheLock(t *testing.T) {
 				t.Error("the panic did not reach the caller")
 			}
 		}()
-		_, _ = dbs[0].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context) error { panic("in the pass") })
+		_, _ = dbs[0].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context, *store.Session) error { panic("in the pass") })
 	}()
 	if n := sweepLocksHeld(ctx, t, tdb.AdminURL, store.SweepRenewal); n != 0 {
 		t.Errorf("%d sweep locks held after a failure and a panic, want 0", n)
 	}
-	if ran, err := dbs[1].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context) error { return nil }); !ran || err != nil {
+	if ran, err := dbs[1].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context, *store.Session) error { return nil }); !ran || err != nil {
 		t.Errorf("the other replica afterwards = %v, %v, want it to run", ran, err)
 	}
 }
@@ -187,7 +187,7 @@ func TestACrashedHolderReleasesTheSweepLock(t *testing.T) {
 	done := make(chan error, 1)
 	var cause error
 	go func() {
-		_, err := dbs[0].WithSweepLock(ctx, store.SweepRenewal, 50*time.Millisecond, func(pass context.Context) error {
+		_, err := dbs[0].WithSweepLock(ctx, store.SweepRenewal, 50*time.Millisecond, func(pass context.Context, _ *store.Session) error {
 			close(holding)
 			select {
 			case <-pass.Done():
@@ -216,7 +216,7 @@ func TestACrashedHolderReleasesTheSweepLock(t *testing.T) {
 
 	took := false
 	for deadline := time.Now().Add(10 * time.Second); !took && time.Now().Before(deadline); {
-		took, err = dbs[1].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context) error { return nil })
+		took, err = dbs[1].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context, *store.Session) error { return nil })
 		if err != nil {
 			t.Fatalf("the other replica: %v", err)
 		}
@@ -253,7 +253,7 @@ func TestASweepLockNeverMeetsAOneKeyLock(t *testing.T) {
 	if _, err := admin.Exec(ctx, `SELECT pg_advisory_lock($1::bigint)`, same); err != nil {
 		t.Fatalf("take the one-key lock: %v", err)
 	}
-	ran, err := dbs[0].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context) error {
+	ran, err := dbs[0].WithSweepLock(ctx, store.SweepRenewal, 0, func(context.Context, *store.Session) error {
 		// And the other way round: with the one-key lock let go, another session takes it on the
 		// same bits while the sweep holds its own.
 		if _, err := admin.Exec(ctx, `SELECT pg_advisory_unlock($1::bigint)`, same); err != nil {

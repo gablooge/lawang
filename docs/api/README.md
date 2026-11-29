@@ -185,7 +185,12 @@ Every webhook is deregistered at the provider first, each subscription row delet
 webhook, then the credential is revoked and the connection deleted. If the provider refuses a
 deregistration, the deletion stops there with everything not yet removed left in place, and the
 same request can be repeated (400: complete the connection again with a token that works first;
-502: the provider did not answer as it should).
+502: the provider did not answer as it should). A deletion waits for a renewal of the
+connection's subscriptions that is in flight, and deregisters what that renewal wrote.
+
+**For Slack, uninstall the app from the workspace as well.** Lawang registers nothing per
+workspace at Slack, so a deletion deregisters nothing there, and the deployment's Slack app keeps
+sending the workspace's events, each of them parked as unowned, until it is uninstalled.
 
 ```sh
 curl -sS -H @"$LAWANG_AUTH" -X DELETE "$LAWANG_API_URL/v1/connections/clickup"

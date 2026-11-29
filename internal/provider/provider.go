@@ -360,8 +360,9 @@ type Registrar interface {
 	// then creates it anew for s.Resource and returns the new one, with its new External and
 	// Secret. That is the recovery, and it is the registrar's because only the provider's own API
 	// can do it. The sweep writes the new registration over the row only while the row still
-	// records the old one, and deregisters it again otherwise, so a renewal racing a deletion
-	// never brings a deleted connection back.
+	// records the old one, and deregisters it again otherwise; and it holds the connection's lock
+	// while it renews, which a deletion waits for, so a renewal and a deletion of one connection
+	// never interleave (ADR 20, decision 4).
 	//
 	// A provider whose registrations neither lapse nor can be lost returns s, and its Register
 	// leaves RenewAt zero so the sweep never asks.

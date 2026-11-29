@@ -145,7 +145,9 @@ func Variables() []Variable {
 				"signed URL from them would let a sender pick part of what it signed.",
 			Default: "none. serve refuses to start when a registered provider's signature covers " +
 				"the URL, because every one of its deliveries would be answered 401. With no such " +
-				"provider registered it starts and serves as usual.",
+				"provider registered it starts and serves as usual. The worker refuses to start " +
+				"without it, because its renewal sweep points every ClickUp webhook at it once a day: " +
+				"give the worker exactly serve's value, or the recheck repoints the webhooks.",
 		},
 		{
 			Name: "LAWANG_VAULT_KEY",
