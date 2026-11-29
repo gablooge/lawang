@@ -319,6 +319,31 @@ telephone number and an IBAN, in `Title` and `Text` only.
   masked, while `1800 123 456` and `1300 655 506`, one range over, are. The leading trunk zero is
   what saves nearly every other national plan (`0812-3456-7890`, `020 7946 0958`), which is why
   the class is this narrow.
+- **What "the `+` is enough" reads, since #89.** The international pattern takes the whole run of
+  digits and separators after the plus, and the bounds judge all of it, never a piece the pattern
+  happened to stop at. Three shape rules keep ordinary text out of that run: **a separator is at
+  most two characters** (a closing parenthesis and a space is the longest a number needs), **a
+  group is two digits or more**, except the one right after a country code of one to three
+  digits, which may be one (Vienna's
+  `+43 1 234567890`, Paris's `+33 1 23 45 67 89`), and **no country code begins with zero**. A run
+  of **more than fifteen digits** is most often a number with something after it, so its longest
+  leading part that ends after a group, stands on its own and holds 8 to 15 digits is the number,
+  and the rest is read as text with no plus in front (`+62 812-3456-7890 0812-3456-7890` is two
+  numbers, `+62 812 3456 7890 12345` is one and a group). That part is exactly what this rule
+  masks if the text stopped there, so the cut takes nothing the rule would not. And **a national
+  number inside a refused plus run is judged on its own terms**, by the national rule, never by the
+  plus (`x+1 555-010-1234` masks `555-010-1234`); one right after a plus does not stand on its own
+  and is not taken (`+0812-3456-7890`). **What this costs, named like the year rule's class:** a
+  group of digits after a number is taken with it while the whole holds fifteen digits or fewer,
+  so `+49 30 123456 10115 Berlin` loses its postcode with the phone, and the postcode is stored in
+  `redaction_map`. Telling a postcode from a last phone group is not something a pattern can do,
+  and before #89 the same text leaked the phone instead. Ordinary text after a plus that holds 8
+  to 15 digits is masked too: an epoch in milliseconds (`+1732881234567`), dotted and spaced runs
+  after a one digit country code (`+2.0.20261129`, `+1.2.34.56.78`, `+1 2 34 56 78`), a date
+  (`+20 1 2026-11-29`), two runs behind one space (`+1343373328 58855`), and a card number after a
+  plus loses its first twelve digits to the cut (`+1234 5678 9012 3456`). **Missed on purpose:** a
+  number written with a spaced dash (`+62 812 - 3456 - 7890`), because a three character separator
+  would let a plus reach across ordinary punctuation, and a miss is recoverable.
 - **One delivery may map at most `MaxSecretsPerDelivery` (1,024) distinct values.** Everything the
   masker finds becomes a permanent row, in one statement, and the text it scans comes from a
   sender: `ingress.DefaultMaxBody` and `record.MaxText` are both 1 MiB, which is tens of thousands

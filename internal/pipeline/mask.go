@@ -49,7 +49,8 @@ var ErrMaskedTooLong = errors.New("pipeline: masking made the field longer than 
 // rather than letting the CHECK refuse the insert later, and that guard is live, not dead.
 // internationalPhoneRe is unbounded too, on purpose (it takes the whole run, see there), but
 // validPhone refuses any match of it that long, since a match holds a digit for every three
-// bytes at worst and so far more than fifteen of them.
+// bytes at worst and so far more than fifteen of them. What appendInternationalPhones may take
+// from such a run instead is its leading part of at most fifteen digits, which is short.
 const maxSecretBytes = 512
 
 // An email address, conservatively. The local part is the characters that are common in real
@@ -79,30 +80,23 @@ var emailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9
 // trusting these.
 //
 // The international pattern takes the whole run because Go's regexp returns the first match it
-// finds and never a second one. The arm it replaces split the run into a country code of up to
-// four digits and two to five groups of two to four, so for "+1555010123456" its first match ended
-// after twelve digits, boundedBy refused it for the digit that followed, and no other split was
-// tried: 13 bare digits, and any group of five or more, reached the sink. Each alternative of this
-// pattern has exactly one way to match any text, because every repetition in it stops only at a
-// character it cannot continue with (a digit run at a separator, a separator at a digit), so its
-// first match is its longest, and validPhone and boundedBy judge the whole of it: E.164's 8 to 15
-// digits, and nothing glued on either side.
-//
-// The groups after the first are two digits or more, which keeps a list of single digits
-// ("+1 2 3 4 5 6 7 8") out. The one exception is the group right after a country code of one to
-// three digits (every E.164 country code is), which may be a single digit, since that is how
-// Vienna and Paris are written ("+43 1 234567890", "+33 1 23 45 67 89"). The two alternatives
-// agree wherever both match, and the first, when it matches at all, matches at least as far, which
-// is why it comes first. A separator run is at most two characters (") " is the longest a number
-// needs), so a longer run of them ends the number.
+// finds and never a second one (issue #89). Each alternative has exactly one way to match any
+// text, because every repetition in it stops only at a character it cannot continue with (a digit
+// run at a separator, a separator at a digit), so its first match is its longest. The rules that
+// decide what that run is, and so what a plus in ordinary text costs, are ADR 12 section 5's and
+// are written there: the whole run is judged, a separator run is at most two characters, a group
+// is two digits or more except right after a country code of one to three digits, no country code
+// begins with zero, a run of more than fifteen digits is judged by its longest valid leading part
+// (appendInternationalPhones), and a national number inside a refused run is judged on its own
+// terms. The two alternatives agree wherever both match, and the first, when it matches at all,
+// matches at least as far, which is why it comes first.
 //
 // The two are separate patterns, scanned one after the other, and not two arms of one. A scan
 // does not look inside a match it has already made, and a run this pattern takes whole can be
-// refused whole ("x+1 555-010-1234" is glued to a word). As one pattern, that refusal would also
-// hide the national number inside the run from the national arm. As two, the national pattern
-// reads the same text on its own terms, and the overlap rule in findSecrets keeps the
-// international match wherever both are taken. A national match never begins with a plus, so the
-// two never begin at the same byte.
+// refused whole ("x+1 555-010-1234" is glued to a word). As two, the national pattern reads the
+// same text on its own terms, and the overlap rule in findSecrets keeps the international match
+// wherever both are taken. A national match never begins with a plus, so the two never begin at
+// the same byte, and boundedBy refuses one that begins right after a plus.
 var (
 	internationalPhoneRe = regexp.MustCompile(`\+(?:[1-9][0-9]{0,2}[ .()\-]{1,2}[0-9]+|[1-9][0-9]*)(?:[ .()\-]{1,2}[0-9]{2,})*`)
 	nationalPhoneRe      = regexp.MustCompile(`\(?[0-9]{3,4}\)?[ .\-][0-9]{3,4}[ .\-][0-9]{3,4}(?:[ .\-][0-9]{2,4})?`)
@@ -150,7 +144,7 @@ func findSecrets(text string) textScan {
 	// the local part is greedy leftwards.
 	found = appendMatches(found, text, emailRe, kindEmail, nil, false)
 	found = appendMatches(found, text, ibanRe, kindIBAN, validIBAN, true)
-	found = appendMatches(found, text, internationalPhoneRe, kindPhone, validPhone, true)
+	found = appendInternationalPhones(found, text)
 	found = appendMatches(found, text, nationalPhoneRe, kindPhone, validPhone, true)
 	sort.SliceStable(found, func(i, j int) bool { return found[i].start < found[j].start })
 	kept := make([]span, 0, len(found))
@@ -169,22 +163,82 @@ func findSecrets(text string) textScan {
 // are the caller's: ok, which decides on the matched value, and bounded, which requires the match
 // to stand on its own.
 func appendMatches(dst []span, text string, re *regexp.Regexp, kind secretKind, ok func(string) bool, bounded bool) []span {
-	for _, m := range re.FindAllStringIndex(text, -1) {
-		v := text[m[0]:m[1]]
+	return appendMatchesIn(dst, text, 0, len(text), re, kind, ok, bounded)
+}
+
+// appendMatchesIn is appendMatches over text[from:to] alone. The offsets it records, and the
+// boundary it checks, are the whole text's, so a match is judged by what is really either side of
+// it and not by where the region happens to end.
+func appendMatchesIn(dst []span, text string, from, to int, re *regexp.Regexp, kind secretKind, ok func(string) bool, bounded bool) []span {
+	for _, m := range re.FindAllStringIndex(text[from:to], -1) {
+		start, end := from+m[0], from+m[1]
+		v := text[start:end]
 		// A value longer than the redaction map can store is not one of the three things the
 		// masker knows, and taking it would leave a value apply has no token for.
 		if len(v) > maxSecretBytes {
 			continue
 		}
-		if bounded && !boundedBy(text, m[0], m[1]) {
+		if bounded && !boundedBy(text, start, end) {
 			continue
 		}
 		if ok != nil && !ok(v) {
 			continue
 		}
-		dst = append(dst, span{start: m[0], end: m[1], secret: foundSecret{Kind: kind, Value: v}})
+		dst = append(dst, span{start: start, end: end, secret: foundSecret{Kind: kind, Value: v}})
 	}
 	return dst
+}
+
+// appendInternationalPhones adds the international numbers in text. A run that stands on its own
+// and holds 8 to 15 digits is one number, whole. A run that stands on its own and holds more is
+// most often a number followed by another number or by a group of digits that is not one
+// ("+62 812-3456-7890 0812-3456-7890", "+62 812 3456 7890 12345"), and refusing it whole would let
+// both reach the sink. So its longest leading part that would be masked on its own is masked (it
+// ends after a group, the boundary rule accepts it there, and it holds 8 to 15 digits), and the
+// rest of the run is left to the national pattern, as text that has no plus in front of it. The
+// part masked is exactly what the plus rule masks if the text stopped there, so this takes nothing
+// that rule would not; ADR 12 section 5 names what it costs. A run refused for anything else (too
+// few digits, glued to a word) is not cut, and the national scan in findSecrets still reads it.
+func appendInternationalPhones(dst []span, text string) []span {
+	for _, m := range internationalPhoneRe.FindAllStringIndex(text, -1) {
+		start, end := m[0], m[1]
+		if !boundedBy(text, start, end) {
+			continue
+		}
+		v := text[start:end]
+		if len(v) <= maxSecretBytes && validPhone(v) {
+			dst = append(dst, span{start: start, end: end, secret: foundSecret{Kind: kindPhone, Value: v}})
+			continue
+		}
+		cut := longestPhonePrefix(text, start, end)
+		if cut < 0 {
+			continue
+		}
+		dst = append(dst, span{start: start, end: cut, secret: foundSecret{Kind: kindPhone, Value: text[start:cut]}})
+		dst = appendMatchesIn(dst, text, cut, end, nationalPhoneRe, kindPhone, validPhone, true)
+	}
+	return dst
+}
+
+// longestPhonePrefix returns the end of the longest leading part of the international run at
+// [start,end) that holds more than fifteen digits, ends after a group, stands on its own there and
+// holds 8 to 15 digits, or -1 when the run holds fifteen digits or fewer or has no such part. It
+// stops reading at the sixteenth digit, so a run of any length costs at most a few dozen bytes.
+func longestPhonePrefix(text string, start, end int) int {
+	cut, digits := -1, 0
+	for i := start + 1; i < end; i++ {
+		if !isDigit(text[i]) {
+			continue
+		}
+		digits++
+		if digits > 15 {
+			return cut
+		}
+		if i+1 < end && !isDigit(text[i+1]) && boundedBy(text, start, i+1) && validPhone(text[start:i+1]) {
+			cut = i + 1
+		}
+	}
+	return -1
 }
 
 // boundedBy reports whether the match at [start,end) stands on its own rather than in the middle

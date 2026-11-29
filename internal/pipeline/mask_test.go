@@ -86,9 +86,29 @@ var (
 		// A separator is at most two characters, so a longer run of them ends the number, and
 		// the five digits before it are not one.
 		"+62 812 ---- 3456 7890",
+		// The edge of that rule: three separator characters already end the number. A real
+		// number written with a spaced dash is missed on purpose (ADR 12 section 5): a longer
+		// separator would let a plus reach across ordinary punctuation, and a miss is recoverable.
+		"+62 812 - 3456 7890",
+		"+62 812 - 3456 - 7890",
+		// The single digit group is allowed only right after a country code of one to three
+		// digits. A leading run of four is not a country code, so the run ends there with four
+		// digits.
+		"+1234 5 678901",
 		// No country code begins with zero, so a plus and a zero is not one, however many digits
-		// follow.
+		// follow: bare, and grouped.
 		"+08123456789012",
+		"+0 12 34 56 78",
+		"+08 1234 5678",
+		// A national number right after a plus is not standing on its own, so the national rule
+		// does not take it either (boundedBy refuses a plus on its left). Here the plus and the zero
+		// are not a country code, and a doubled plus is not a number at all.
+		"+0812-3456-7890",
+		"C++12345678",
+		// A comma and a colon are not separators: an amount, a short list, and a time.
+		"+1,234,567.89",
+		"+1234, 5678",
+		"+12:30:45 1234",
 
 		// IPv4 addresses, every one of which the pattern matches and validPhone refuses for having
 		// four groups. These are the class the round 1 review found being replaced by a phone
@@ -377,6 +397,34 @@ func TestAnInternationalNumberIsMaskedWhole(t *testing.T) {
 		// the boundary rule refuses, and the national number after it is masked on its own terms.
 		{"x+1 555-010-1234", "x+1 [phone:TOKEN0]", "a refused international run, with a national number in it"},
 
+		// A run of more than fifteen digits is cut after its longest leading part that stands on
+		// its own and holds 8 to 15, and the rest is read without the plus. Refused whole, each
+		// of these leaked both numbers.
+		{"+62 812-3456-7890 0812-3456-7890", "[phone:TOKEN0] [phone:TOKEN1]", "two numbers behind one space"},
+		{"+1 555 010 1234 0812-3456-7890", "[phone:TOKEN0] [phone:TOKEN1]",
+			"two numbers, and the cut is not after 0812, where a dash follows"},
+		{"+62 812 3456 7890 12345", "[phone:TOKEN0] 12345", "a number and a group that is not one"},
+		{"+49 30 123456789012", "+49 30 123456789012", "no part of sixteen digits stands alone with eight"},
+		{"+62 812 3456 7890(0812) 3456-7890", "[phone:TOKEN0](0812) 3456-7890",
+			"the rest is judged by what is really on its left, and a digit is glued to it"},
+
+		// What a run that takes every group costs, pinned so that it stays a decision (ADR 12
+		// section 5). A group of digits after a number is taken with it while the whole holds
+		// fifteen digits or fewer, so the postcode goes with the phone and is stored with it.
+		{"+49 30 123456 10115 Berlin", "[phone:TOKEN0] Berlin", "a postcode after a number, taken with it"},
+		{"+62 812 3456 7890 12 apples", "[phone:TOKEN0] apples", "a count after a number, taken with it"},
+		{"+1234 5678 9012 3456", "[phone:TOKEN0] 3456", "a card number after a plus is cut like a phone"},
+		// Each of these is ordinary text after a plus with 8 to 15 digits in it, and the plus is
+		// enough: an epoch in milliseconds, dotted runs, single digit lists ending in pairs, a date.
+		{"+1732881234567", "[phone:TOKEN0]", "an epoch in milliseconds"},
+		{"offset +1732881234567,", "offset [phone:TOKEN0],", "the same, in a sentence"},
+		{"+2.0.20261129", "[phone:TOKEN0]", "a version with a date in it"},
+		{"+1.2.34.56.78", "[phone:TOKEN0]", "a dotted run after a one digit country code"},
+		{"+1 2 34 56 78", "[phone:TOKEN0]", "a spaced run after a one digit country code"},
+		{"+20 1 2026-11-29", "[phone:TOKEN0]", "a date after a plus and a one digit group"},
+		{"+1343373328 58855", "[phone:TOKEN0]", "two runs of digits behind one space"},
+		{"+2026-11-29 12:30:45", "[phone:TOKEN0]:30:45", "a date and a time: the colon ends the run"},
+
 		// The boundary rule, unchanged by #89: a number glued to a word is part of that word. This
 		// is the shape Slack's unwrapping can produce from a labelled tel link
 		// ("call<tel:+15550101234|+15550101234>now"), and it is the unwrapper's to avoid (B20).
@@ -388,61 +436,124 @@ func TestAnInternationalNumberIsMaskedWhole(t *testing.T) {
 	}
 }
 
+// spelling is a number written the way a person might, together with what the property needs to
+// know about it: how many digits it holds, and every place it could be cut after a group.
+type spelling struct {
+	text   string
+	digits int
+	cuts   []spellingCut
+}
+
+// spellingCut is the end of a group that is not the last: the bytes and the digits before it, and
+// whether the separator after it lets the part before it stand on its own. A single "." or "-"
+// does not (a digit follows it, which is a dotted or dashed run cut short); a space, a
+// parenthesis and any two character separator do.
+type spellingCut struct {
+	bytes, digits int
+	standsAlone   bool
+}
+
+// group adds a group of digits behind sep, which is empty only before the first.
+func (sp *spelling) group(sep, digits string) {
+	if sp.text != "" {
+		sp.cuts = append(sp.cuts, spellingCut{
+			bytes:       len(sp.text),
+			digits:      sp.digits,
+			standsAlone: sep != "" && (len(sep) == 2 || strings.ContainsAny(sep[:1], " ()")),
+		})
+	}
+	sp.text += sep + digits
+	sp.digits += len(digits)
+}
+
+// international is the international number the masker must find in sp, by ADR 12 section 5: all
+// of it when it holds 8 to 15 digits; when it holds more, its longest leading part that stands on
+// its own and holds 8 to 15; and otherwise nothing.
+func (sp spelling) international() string {
+	switch {
+	case sp.digits >= 8 && sp.digits <= 15:
+		return sp.text
+	case sp.digits > 15:
+		want := ""
+		for _, c := range sp.cuts {
+			if c.standsAlone && c.digits >= 8 && c.digits <= 15 {
+				want = sp.text[:c.bytes]
+			}
+		}
+		return want
+	}
+	return ""
+}
+
 // e164Spelling writes a number of the given digit count the way a person might: a plus, a
 // country code of one to three digits, then groups behind zero, one or two separator characters.
 // The group right after the country code may be a single digit (Vienna, Paris); every group after
 // it has two or more, which is the one shape rule the international pattern adds to E.164's
 // count.
-func e164Spelling(r *rand.Rand, digits int) string {
+func e164Spelling(r *rand.Rand, digits int) spelling {
 	seps := []string{"", " ", "-", ".", "(", ")", " (", ") ", "  ", "--", ". ", "-("}
 	d := make([]byte, digits)
 	for i := range d {
 		d[i] = byte('0' + r.IntN(10))
 	}
 	d[0] = byte('1' + r.IntN(9)) // a country code never begins with zero
-	var b strings.Builder
-	b.WriteByte('+')
 	cc := min(1+r.IntN(3), digits)
-	b.Write(d[:cc])
+	sp := spelling{text: "+" + string(d[:cc]), digits: cc}
 	rest := d[cc:]
 	for least := 1; len(rest) > 0; least = 2 {
 		n := min(least+r.IntN(6), len(rest))
 		if len(rest)-n == 1 {
 			n++ // a last group of one digit is not a group, so this one takes it
 		}
-		b.WriteString(seps[r.IntN(len(seps))])
-		b.Write(rest[:n])
+		sp.group(seps[r.IntN(len(seps))], string(rest[:n]))
 		rest = rest[n:]
 	}
-	return b.String()
+	return sp
 }
 
-// spellingContexts are the places a number is written in, each with nothing glued to it.
-var spellingContexts = []string{"%s", " %s ", "x %s y", "call %s now", "(%s)", "%s, then", "tel: %s."}
+// spellingContexts are the places a number is written in, each with nothing glued to it. The last
+// two put a group of digits after it, behind one space, which is where the whole-run rule decides
+// between taking the group with the number, cutting before it, and refusing both: a count, and a
+// postcode.
+var spellingContexts = []struct{ format, follow string }{
+	{"%s", ""}, {" %s ", ""}, {"x %s y", ""}, {"call %s now", ""}, {"(%s)", ""}, {"%s, then", ""},
+	{"tel: %s.", ""}, {"%s apples", "12"}, {"%s Berlin", "10115"},
+}
 
-// checkE164Spelling is the property itself: a spelling of 8 to 15 digits is one phone token and
-// the text around it is untouched, and any other count is not an international match at all.
+// checkE164Spelling is the property itself: the international number found is the one
+// spelling.international names, as one phone token, and the text around it is untouched. When the
+// run holds fifteen digits or fewer it is the only phone; past that, what is left after the cut
+// may hold a national number, which the national rule judges on its own and this does not.
 func checkE164Spelling(t *testing.T, r *rand.Rand) {
 	t.Helper()
-	digits := 1 + r.IntN(20)
-	number := e164Spelling(r, digits)
-	text := fmt.Sprintf(spellingContexts[r.IntN(len(spellingContexts))], number)
-	var phones []string
+	sp := e164Spelling(r, 1+r.IntN(20))
+	number := sp.text
+	ctx := spellingContexts[r.IntN(len(spellingContexts))]
+	if ctx.follow != "" {
+		sp.group(" ", ctx.follow)
+	}
+	text := fmt.Sprintf(ctx.format, sp.text)
+	want := sp.international()
+	var phones, international []string
 	for _, sec := range pipeline.Find(text).Secrets() {
 		if sec.Kind == pipeline.KindPhone {
 			phones = append(phones, sec.Value)
+			if strings.HasPrefix(sec.Value, "+") {
+				international = append(international, sec.Value)
+			}
 		}
 	}
-	if digits >= 8 && digits <= 15 {
-		if len(phones) != 1 || phones[0] != number {
-			t.Fatalf("%d digits in %q: found %q, want exactly %q", digits, text, phones, number)
+	if want == "" {
+		if len(international) != 0 {
+			t.Fatalf("%d digits in %q (number %q): %q was taken as an international number", sp.digits, text, number, international)
 		}
 		return
 	}
-	for _, p := range phones {
-		if strings.HasPrefix(p, "+") {
-			t.Fatalf("%d digits in %q: %q was taken as an international number", digits, text, p)
-		}
+	if len(international) != 1 || international[0] != want {
+		t.Fatalf("%d digits in %q (number %q): found %q, want exactly %q", sp.digits, text, number, international, want)
+	}
+	if sp.digits <= 15 && len(phones) != 1 {
+		t.Fatalf("%d digits in %q: found %q, want only %q", sp.digits, text, phones, want)
 	}
 }
 
