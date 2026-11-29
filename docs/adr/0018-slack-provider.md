@@ -197,11 +197,20 @@ keeps both label and target, because the target may be the content. The full tab
 `unwrapMrkdwn`.
 
 A telephone link with no label (Slack's clients always send one, a bot need not) has only its
-target, and a bare national number like `5550101234` is a digit run the masker never masks. So a
-global number (`+` then 8 to 15 digits) becomes `+` and its digits, the spelling the masker's
-international rule recognizes, and anything else becomes `[phone]` and the number is dropped:
-regrouping a national number into a spelling the masker would catch means guessing where its
-groups go. `TestSlacksLinksAreMaskedOnceUnwrapped` runs Slack's output through the real masker.
+target, and **it becomes `[phone]`, whatever the target: its number is dropped, and is not in the
+redaction map.** No spelling the normalizer could give the bare target is one the masker catches in
+every context. A national number like `5550101234` is a digit run the masker never masks. A global
+number written as `+` and its digits was tried in round 1 of review and leaked in round 2: with the
+`<` and `>` gone, the masker's boundary rule reads the link's neighbours, so
+`call<tel:+15550101234>now` and two links back to back (`+15550101234+15550105678`) were not masked,
+or only in part, and a `+` with thirteen digits is matched one digit short and refused even between
+spaces. Padding does not fix the last case, and spelling the number in groups the masker would
+always match means guessing where its groups go. The masker is not changed for this, because its
+rules are shared by every provider (ADR 12 decision 5). A link Slack's own clients write keeps its
+label, which the masker reads like any other text. `TestATelLinkWithNoLabelIsNeverInTheClear` runs
+seven spellings through the real unwrapper and the real masker in sixteen contexts and finds no two
+digits in a row in what survives; `TestSlacksLinksAreMaskedOnceUnwrapped` does the same for a
+message that mixes every kind of link.
 
 ### 8. Slack is a `Degrader`, except where the audience is unknown
 

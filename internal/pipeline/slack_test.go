@@ -87,8 +87,8 @@ func normalizeSlack(t *testing.T, p *pipeline.Pipeline, body []byte) (pipeline.N
 
 // TestSlacksLinksAreMaskedOnceUnwrapped is the claim ADR 18 decision 7 makes, proved through the
 // masker rather than at the normalizer's output: an address or a number that Slack's mrkdwn hid
-// in a link target, an escape or a bare telephone link reaches the sink as a placeholder, and the
-// one spelling the masker cannot recognize (a bare national number) never reaches it at all.
+// in a link target or an escape reaches the sink as a placeholder, and a telephone link with no
+// label never reaches it at all (TestATelLinkWithNoLabelIsNeverInTheClear has every context).
 func TestSlacksLinksAreMaskedOnceUnwrapped(t *testing.T) {
 	t.Parallel()
 	var status atomic.Int32
@@ -124,10 +124,82 @@ func TestSlacksLinksAreMaskedOnceUnwrapped(t *testing.T) {
 	for _, row := range e.redactionRows() {
 		kinds[row.kind] = append(kinds[row.kind], row.value)
 	}
-	if len(kinds["phone"]) != 2 || len(kinds["email"]) != 2 {
-		t.Fatalf("the redaction map holds %v, want two numbers and two addresses", kinds)
+	if len(kinds["phone"]) != 1 || len(kinds["email"]) != 2 {
+		t.Fatalf("the redaction map holds %v, want the labelled number and two addresses", kinds)
 	}
 }
+
+// TestATelLinkWithNoLabelIsNeverInTheClear is ADR 18 decision 7's rule for a telephone link with
+// no label, proved with the real unwrapper (through Normalize) and the real masker (Find, then
+// Apply) rather than by reading the unwrapper's output.
+//
+// It is a table because the context is what decides. Once '<' and '>' are gone, the masker's
+// boundary rule reads the neighbours of the number: a letter, a digit, a '+' or another link next
+// to it defeat the rule, and some lengths are missed even between spaces (a '+' and thirteen
+// digits). So every number below is tried in every context below, and the one property asserted
+// is that no two digits in a row survive masking: the contexts and the placeholders hold single
+// digits only, so any run of two is part of a number.
+func TestATelLinkWithNoLabelIsNeverInTheClear(t *testing.T) {
+	t.Parallel()
+	numbers := []string{
+		"+15550101234",       // eleven digits, the shape the round 2 review probed with
+		"+1-555-010-1234",    // the same, with the separators RFC 3966 allows
+		"+12345678",          // the shortest global number
+		"+1555010123456",     // thirteen digits, missed by the masker even between spaces
+		"+155501012345678",   // fifteen, the longest
+		"5550101234",         // a national number, never masked as bare digits
+		"+15550101234;ext=1", // a parameter
+	}
+	contexts := []struct{ name, before, after string }{
+		{"alone", "", ""},
+		{"between spaces", "call ", " now"},
+		{"a letter on the left", "call", " now"},
+		{"a letter on the right", "call ", "now"},
+		{"letters on both sides", "call", "now"},
+		{"a digit on the left", "a1", " b"},
+		{"a digit on the right", "a ", "2b"},
+		{"digits on both sides", "1", "2"},
+		{"a plus on the left", "+", ""},
+		{"punctuation", "(", ")."},
+		{"a dash and a digit on the right", "", "-5"},
+		{"a dot and a digit on the right", "", ".5"},
+		{"newlines", "call:\n", "\nthanks"},
+		{"an emoji on either side", "\U0001F4DE", "\U0001F44D"},
+		{"two links back to back", "", "<tel:+15550105678>"},
+		{"three links back to back", "<tel:+15550105678>", "<tel:+15550109876>"},
+	}
+	for _, num := range numbers {
+		for _, c := range contexts {
+			text := c.before + "<tel:" + num + ">" + c.after
+			t.Run(c.name+" "+num, func(t *testing.T) {
+				t.Parallel()
+				// A provider each, because one would spend its workspace's hydration budget.
+				var status atomic.Int32
+				p := newPipeline(t, pipeline.Options{}, newSlack(t, &status))
+				n, err := normalizeSlack(t, p, slackMessage(t, text))
+				if err != nil {
+					t.Fatalf("Normalize: %v", err)
+				}
+				recs := pipeline.RecordsOf(n)
+				if len(recs) != 1 {
+					t.Fatalf("normalized %d records, want 1", len(recs))
+				}
+				got := mask(t, recs[0].Text)
+				for i := 1; i < len(got); i++ {
+					if isDigit(got[i-1]) && isDigit(got[i]) {
+						t.Fatalf("%q unwrapped to %q and masked to %q: a run of digits survived",
+							text, recs[0].Text, got)
+					}
+				}
+				if !strings.Contains(got, "[phone]") {
+					t.Fatalf("%q masked to %q, with no [phone] where the number was", text, got)
+				}
+			})
+		}
+	}
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // TestARateLimitedSlackHydrationIsNeverDeliveredWithoutItsAuthor is the rate-limit rule with the
 // provider it was written for. Slack is a Degrader, so before the rule a 429 delivered the message

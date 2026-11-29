@@ -31,12 +31,9 @@ var entities = strings.NewReplacer("&amp;", "&", "&lt;", "<", "&gt;", ">")
 //   - <tel:digits|label> is "label". A telephone link's target is the label's own number
 //     re-spelled as bare digits, which the masker can never recognize, so keeping it would keep
 //     the one copy of the number masking cannot reach.
-//   - <tel:...> with no label is the target as an international number, "+" and its digits, when
-//     it is one: the masker recognizes that spelling. Anything else is "[phone]" and the number is
-//     dropped. Slack's own clients always send a label, and a bot need not; a bare national
-//     number ("<tel:5550101234>") is a run of digits the masker never masks, and re-grouping it
-//     into a spelling it would mask means guessing where the groups go, so it fails closed
-//     instead. See telephone.
+//   - <tel:...> with no label is "[phone]", and the number is dropped. Slack's own clients
+//     always send a label, and a bot need not. No spelling of the bare target is one the masker
+//     catches in every context, so none is passed on. See telephone.
 //   - <@U123> and <@U123|name> are "@U123" and "@name", <#C123> and <#C123|name> are "#C123" and
 //     "#name": a mention keeps its sigil, so it still reads as one.
 //   - <!here>, <!channel> and <!everyone> are "@here", "@channel" and "@everyone"; any other
@@ -97,37 +94,30 @@ func readable(seq string) string {
 	}
 }
 
-// telephone is what a telephone link with no label reads as: "+" and the digits when the target
-// is a global number in the sense of RFC 3966 (a '+', then 8 to 15 digits, the first not a zero,
-// with only the visual separators '-', '.', '(' and ')' between them), which is the spelling the
-// masker's international rule recognizes; "[phone]" for anything else; and nothing for an empty
-// target. A parameter (";ext=12") is not a digit, so a target that carries one is "[phone]" too.
+// telephone is what a telephone link with no label reads as: nothing for an empty target, and
+// "[phone]" for every other target. No digit of the target is ever passed on.
 //
-// It never hands the masker a number it might miss. Every result is either a spelling the
-// masker masks or one that carries no digits at all.
+// The masker is not asked to catch the number, because it would not always catch it, and the
+// masker is not this package's to change. Once the '<' and '>' are gone, the text around the link
+// decides whether the masker's boundary rule accepts a match: "call<tel:+15550101234>now" would
+// unwrap to a number glued to two letters, two links back to back to
+// "+15550101234+15550105678", and the masker refuses the first and the second number. Padding
+// does not rescue it either: the international pattern is a shape of digit groups, so a '+' and
+// thirteen digits written together are matched one digit short and refused at the same rule,
+// between two spaces. Spelling the number so the masker would always catch it means choosing
+// where its groups go, a guess about a number nobody wrote out. So the cost is paid here, where
+// it is safe in every context: a label-less number is not in the redaction map, and the record
+// says only that a number was there. TestATelLinkWithNoLabelIsNeverInTheClear, in
+// internal/pipeline, runs this through the real masker in every context.
 func telephone(target string) string {
 	if target == "" {
 		return ""
 	}
-	rest, global := strings.CutPrefix(target, "+")
-	var digits []byte
-	for i := range len(rest) {
-		switch c := rest[i]; {
-		case c >= '0' && c <= '9':
-			digits = append(digits, c)
-		case c == '-' || c == '.' || c == '(' || c == ')':
-		default:
-			return telephoneWord
-		}
-	}
-	if !global || len(digits) < 8 || len(digits) > 15 || digits[0] == '0' {
-		return telephoneWord
-	}
-	return "+" + string(digits)
+	return telephoneWord
 }
 
-// telephoneWord stands for a telephone link whose number this package will not pass on, because
-// the masker could not be relied on to recognize it.
+// telephoneWord stands for a telephone link with no label, whose number this package never
+// passes on.
 const telephoneWord = "[phone]"
 
 // labelled is a link's label with what it points at beside it, or the target alone when there is
