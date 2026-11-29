@@ -206,7 +206,8 @@ services:
   # role, and as the superuser, which is how the in-process suite reads every table too, so that
   # row-level security cannot hide a row from an assertion that says there is none.
   acceptance:
-    image: golang:1.26.11-alpine
+    # The Lawang image's toolchain, by the same digest (the Dockerfile says why, and how to move it).
+    image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
     pull_policy: missing
     profiles: [acceptance]
     working_dir: /src

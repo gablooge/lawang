@@ -17,9 +17,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      # setup-go v6 and later install the release go.mod's toolchain line names (v5 read only the
+      # go directive, so CI ran on go1.26.0 rather than the patch release the image ships with),
+      # and set GOTOOLCHAIN=local so that nothing switches to another toolchain behind it.
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Go is go.mod's toolchain
+        run: |
+          want=$(sed -n 's/^toolchain //p' go.mod)
+          got=$(go env GOVERSION)
+          echo "go.mod names $want, the runner has $got"
+          test -n "$want" && test "$got" = "$want"
       - name: go mod tidy
         run: make tidy
       - name: generated queries are current
@@ -29,6 +38,6 @@ jobs:
       - name: lint
         uses: golangci/golangci-lint-action@v8
         with:
-          version: v2.10
+          version: v2.15
       - name: test
         run: make test

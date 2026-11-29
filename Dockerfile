@@ -13,14 +13,24 @@
 # links into "make build"; a build without it reports "dev", which is what appversion says about a
 # binary with no release version and no VCS revision.
 
-# The Go toolchain. go.mod's "go 1.26.0" is the oldest Go the module builds with, and what CI
-# tests on (setup-go reads go-version-file). The image is built with the newest patch release of
-# that same minor version on purpose: a patch release carries security fixes and no language
-# change, and the image is what ships. The minor version has to match go.mod's, and
-# make compose-smoke fails when it does not, so raising one without the other is caught.
-ARG GO_VERSION=1.26.11
+# The Go toolchain. go.mod's "go 1.27.0" is the oldest Go the module builds with, and its
+# "toolchain go1.27.4" is the release everything is built and tested with: CI installs it
+# (setup-go reads the toolchain line), a local go command older than it switches to it, and the
+# image is built with it too. A patch release carries security fixes and no language change, and
+# the image is what ships, so the toolchain line names the newest patch release and this follows
+# it. make compose-smoke fails when GO_VERSION is not go.mod's toolchain.
+#
+# The builder is pinned by digest as well, like the distroless base below: a tag such as
+# "1.27.4-alpine" is rebuilt in place whenever Alpine or the image itself changes, and this image
+# compiles what ships, so whatever is pushed to the tag would go into the binary. The digest is
+# the index digest of golang:${GO_VERSION}-alpine, and the two change together: to move to a newer
+# Go, change the toolchain line in go.mod, GO_VERSION here and in deploy/compose/fakes.Dockerfile,
+# and the acceptance image in compose.yaml, then take the "Digest:" line of
+#   docker buildx imagetools inspect golang:<the new version>-alpine
+# for all three. make compose-smoke checks that the digest is that Go.
+ARG GO_VERSION=1.27.4
 
-FROM golang:${GO_VERSION}-alpine AS build
+FROM golang:${GO_VERSION}-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 
 WORKDIR /src
 

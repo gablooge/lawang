@@ -8,10 +8,11 @@
 # fixtures the fake answers from. The root .dockerignore keeps every testdata directory out of the Lawang image, and
 # that stays as it is.
 
-# The same toolchain as the Lawang image (the Dockerfile at the root says why this patch release).
-ARG GO_VERSION=1.26.11
+# The same toolchain as the Lawang image, by the same digest (the Dockerfile at the root says why
+# this patch release, why the digest, and how to move both).
+ARG GO_VERSION=1.27.4
 
-FROM golang:${GO_VERSION}-alpine AS build
+FROM golang:${GO_VERSION}-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 
 WORKDIR /src
 

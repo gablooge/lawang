@@ -51,14 +51,32 @@ pass() {
 	echo "smoke: ok: $*"
 }
 
-# 0. The image's Go is the minor version go.mod names. The Dockerfile takes the newest patch of it
-# on purpose (its comment says why); a different minor would build the image with a toolchain the
-# tests never ran on.
-want=$(sed -n 's/^go \([0-9]*\.[0-9]*\).*/\1/p' "$root/go.mod")
-have=$(sed -n 's/^ARG GO_VERSION=\([0-9]*\.[0-9]*\).*/\1/p' "$root/Dockerfile")
-[ -n "$want" ] && [ "$have" = "$want" ] ||
-	fail "the Dockerfile builds with Go ${have:-?} and go.mod names Go ${want:-?}"
-pass "the Dockerfile's Go ($have) is go.mod's minor version"
+# 0. Everything that builds or tests Lawang in a container uses the Go that CI uses: the release
+# go.mod's toolchain line names, from one pinned image (the Dockerfile says why that release and
+# why the digest). The Lawang image, the fakes image and the acceptance service must agree with
+# go.mod and with each other, and the digest must be that release: a GO_VERSION raised without
+# its digest would otherwise go on building with the old Go while naming the new one.
+want=$(sed -n 's/^toolchain go\([0-9][0-9.]*\)$/\1/p' "$root/go.mod")
+[ -n "$want" ] || fail "go.mod has no toolchain line naming a Go release"
+builder() { # builder FILE prints "GO_VERSION digest" of the file's build stage, "?" for a missing one
+	v=$(sed -n 's/^ARG GO_VERSION=\([0-9][0-9.]*\)$/\1/p' "$1")
+	d=$(sed -n 's/^FROM golang:${GO_VERSION}-alpine@\(sha256:[0-9a-f]\{64\}\) AS build$/\1/p' "$1")
+	echo "${v:-?} ${d:-?}"
+}
+lawang_go=$(builder "$root/Dockerfile")
+fakes_go=$(builder "$here/fakes.Dockerfile")
+acceptance_go=$(sed -n 's/^    image: golang:\([0-9][0-9.]*\)-alpine@\(sha256:[0-9a-f]\{64\}\)$/\1 \2/p' "$root/compose.yaml")
+digest=${lawang_go#* }
+[ "$lawang_go" = "$want $digest" ] && [ "$digest" != "?" ] ||
+	fail "the Dockerfile builds with '$lawang_go' (Go and digest), and go.mod's toolchain is go$want"
+[ "$fakes_go" = "$lawang_go" ] ||
+	fail "fakes.Dockerfile builds with '$fakes_go', and the Dockerfile with '$lawang_go'"
+[ "$acceptance_go" = "$lawang_go" ] ||
+	fail "compose.yaml's acceptance service runs '${acceptance_go:-?}', and the Dockerfile builds with '$lawang_go'"
+got=$(docker run --rm --pull missing "golang@$digest" go env GOVERSION) ||
+	fail "golang@$digest could not be run"
+[ "$got" = "go$want" ] || fail "golang@$digest is $got, not go$want"
+pass "the images build and test with go$want, go.mod's toolchain, from one digest that is that release"
 
 # 1. Without the generated secrets compose refuses to start, and says which variable is missing.
 : >"$envfile"
