@@ -85,10 +85,26 @@ created in this call is deregistered and the row written for it deleted, so a ro
 posting deliveries no row records, and the retry does not meet it as a duplicate. The credential
 kept aside is put back, or the new one revoked when there was none, so **a token the provider
 refuses never replaces one that works**: re-running `lawang connect` with a mistyped token is a
-400 that leaves the connection, its hydration and its deletion as they were. The rows and webhooks
-that come back unchanged from an update in place are not this call's and are left alone. The undo
+400 that leaves the connection, its hydration and its deletion as they were.
+
+What the undo deregisters is decided from what Lawang already knows, not from what the registrar
+labelled (round 2 of the review). **A webhook any existing row records is never deregistered**:
+one that came back as an unchanged update is that row's, and so is one the registrar returned for a
+new workspace while another row already carries it, which is exactly the case
+`ErrSubscriptionConflict` reports; deleting it would disconnect a working workspace while its row
+still reads active. It is left, and the error says so. **Everything else is deregistered as this
+call's tenant and provider**, whatever the registrar labelled it, because it was all made with this
+call's credential; undoing a subscription mislabelled with tenant B as tenant B would read B's
+credential on a request authenticated as A, on the very path the tenant guard exists for. The undo
 runs on a context of its own (60 seconds), because the request's deadline is its commonest cause,
-and says so in the error if any of it could not be done. Once every row is written the new
+and says so in the error if any of it could not be done.
+
+**"Never" has one gap: a crash.** Between storing the new credential and putting the old one back,
+the vault holds the one being tried. A process that dies in that window leaves a refused token in
+place with the connection still active, and DELETE answers 400 until `lawang connect` is run again
+with the token that works, which is the recovery. Storing only after the registrar succeeds was
+considered and is worse: its crash window leaves webhooks at the provider with no credential that
+can deregister them. Once every row is written the new
 registration is the connection's: a failure in the stale-workspace step or the activation is
 answered as an error and not undone, and completing again finishes it.
 
@@ -121,7 +137,9 @@ which ClickUp documents for create and for update; an answer without one is refu
 stored, because an empty secret verifies nothing.
 
 A registration that fails part of the way (one request per workspace) deletes the webhooks that
-call created before it returns the error, on a context of its own, and says so if it could not. A
+call created before it returns the error, on a context of its own bounded at 60 seconds for the
+whole cleanup (it runs under the per-connection lock, so a provider that hangs must not hold the
+lock for one timeout per webhook), and says so if it could not. A
 webhook it only updated is left, because its row still records it.
 
 **The registrar waits for the rate limiter; hydration does not.** The ClickUp client's token bucket

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gablooge/lawang/internal/config"
@@ -10,6 +13,26 @@ import (
 	"github.com/gablooge/lawang/internal/provider/clickup/clickuptest"
 	"github.com/gablooge/lawang/internal/vault"
 )
+
+// TestTheInsecureSwitchIsLoggedAtStart. The warning is the only trace an operator gets that
+// tenants' tokens may travel in clear text, so it is one WARN naming the variable when the switch
+// is on, and nothing when it is off.
+func TestTheInsecureSwitchIsLoggedAtStart(t *testing.T) {
+	t.Parallel()
+	for _, on := range []bool{true, false} {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+		warnInsecureProviderAPIs(config.Config{ClickUpAPIURL: "http://fake-clickup:8080", InsecureProviderAPIs: on}, logger)
+		lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+		switch {
+		case on && (len(lines) != 1 || !strings.Contains(lines[0], `"level":"WARN"`) ||
+			!strings.Contains(lines[0], "LAWANG_INSECURE_PROVIDER_APIS")):
+			t.Errorf("with the switch on the log is %q, want one WARN naming the variable", buf.String())
+		case !on && buf.Len() != 0:
+			t.Errorf("with the switch off the log is %q, want nothing", buf.String())
+		}
+	}
+}
 
 // TestServesClickUpUsesTheConfiguredAPIAndPublicURL. The compose stack (B27) points serve at a
 // fake ClickUp through LAWANG_CLICKUP_API_URL; a provider built without it would send every

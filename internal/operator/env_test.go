@@ -176,6 +176,7 @@ type env struct {
 	tdb     testdb.Database
 	v       *vault.Local
 	reg     *registrar
+	pr      *provider.Registry
 	handler http.Handler
 	logs    *bytes.Buffer
 }
@@ -205,16 +206,43 @@ func setup(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logs := &bytes.Buffer{}
-	api, err := operator.New(operator.Options{DB: db, Registry: pr, Vault: v, Logger: slog.New(slog.NewTextHandler(logs, nil))})
+	e := &env{t: t, ctx: ctx, db: db, tdb: tdb, v: v, reg: r, pr: pr, logs: &bytes.Buffer{}}
+	e.handler = e.handlerWith(v)
+	return e
+}
+
+// handlerWith is the handler serve builds around an API whose vault is v.
+func (e *env) handlerWith(v vault.Vault) http.Handler {
+	e.t.Helper()
+	api, err := operator.New(operator.Options{DB: e.db, Registry: e.pr, Vault: v, Logger: slog.New(slog.NewTextHandler(e.logs, nil))})
 	if err != nil {
-		t.Fatal(err)
+		e.t.Fatal(err)
 	}
-	h, err := ingress.New(pr, stubHub{}, ingress.Options{Routes: api.Routes(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	h, err := ingress.New(e.pr, stubHub{}, ingress.Options{Routes: api.Routes(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
-		t.Fatalf("ingress.New with the API's routes: %v", err)
+		e.t.Fatalf("ingress.New with the API's routes: %v", err)
 	}
-	return &env{t: t, ctx: ctx, db: db, tdb: tdb, v: v, reg: r, handler: h, logs: logs}
+	return h
+}
+
+// failingVault is a vault whose Store succeeds failStoreAfter times and then refuses, the way a
+// vault whose backend went away part of the way through would.
+type failingVault struct {
+	vault.Vault
+	mu             sync.Mutex
+	stores         int
+	failStoreAfter int
+}
+
+func (f *failingVault) Store(ctx context.Context, t tenancy.ID, p string, c vault.Credential) error {
+	f.mu.Lock()
+	f.stores++
+	n := f.stores
+	f.mu.Unlock()
+	if n > f.failStoreAfter {
+		return vault.ErrUnavailable
+	}
+	return f.Vault.Store(ctx, t, p, c)
 }
 
 // issue returns a new operator token for tenant.
@@ -253,6 +281,12 @@ func (r response) errorText(t *testing.T) string {
 // do sends one request with token as the bearer credential (none when it is empty).
 func (e *env) do(token, method, path string, body any) response {
 	e.t.Helper()
+	return e.doOn(e.handler, token, method, path, body)
+}
+
+// doOn is do, served by h.
+func (e *env) doOn(h http.Handler, token, method, path string, body any) response {
+	e.t.Helper()
 	var rd io.Reader = http.NoBody
 	switch b := body.(type) {
 	case nil:
@@ -270,7 +304,7 @@ func (e *env) do(token, method, path string, body any) response {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	rec := httptest.NewRecorder()
-	e.handler.ServeHTTP(rec, req)
+	h.ServeHTTP(rec, req)
 	return response{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes()}
 }
 
@@ -316,4 +350,24 @@ func (e *env) admin() *pgx.Conn {
 	}
 	e.t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	return conn
+}
+
+// recordingVault records the tenant of every Fetch, so a test can show whose credential was read.
+type recordingVault struct {
+	vault.Vault
+	mu      sync.Mutex
+	fetched []tenancy.ID
+}
+
+func (r *recordingVault) Fetch(ctx context.Context, t tenancy.ID, p string) (vault.Credential, error) {
+	r.mu.Lock()
+	r.fetched = append(r.fetched, t)
+	r.mu.Unlock()
+	return r.Vault.Fetch(ctx, t, p)
+}
+
+func (r *recordingVault) reads() []tenancy.ID {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.fetched)
 }

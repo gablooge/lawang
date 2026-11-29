@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -240,13 +241,33 @@ func (c *connections) complete(ctx context.Context, t tenancy.ID, key string, fi
 			return Connection{}, rb.undo(ctx, registrarError(err))
 		}
 		had := make(map[string]string, len(existing)) // resource to the webhook its row records
+		recorded := make(map[string]bool, len(existing))
 		for _, s := range existing {
 			had[s.Resource] = s.External
-		}
-		for _, s := range got {
-			if ext, ok := had[s.Resource]; !ok || ext != s.External {
-				rb.created = append(rb.created, s)
+			if s.External != "" {
+				recorded[s.External] = true
 			}
+		}
+		// What an undo would deregister: every webhook the registrar returned that no existing row
+		// records. One an existing row records is that row's, whether it came back as an unchanged
+		// update in place or as the id a conflicting row already carries, and deregistering it would
+		// disconnect a workspace that works; it is left, and the error says so.
+		//
+		// Each is undone as THIS call's tenant and provider, never as the registrar labelled it:
+		// everything in got was made with this call's credential, and the label is exactly what the
+		// guard below distrusts. Undoing a subscription labelled with tenant B as tenant B would read
+		// B's credential on a request authenticated as A.
+		for _, s := range got {
+			if ext, ok := had[s.Resource]; ok && ext == s.External {
+				continue
+			}
+			if recorded[s.External] {
+				rb.shared++
+				continue
+			}
+			rb.created = append(rb.created, provider.Subscription{
+				Tenant: t, Provider: e.Key(), Resource: s.Resource, External: s.External,
+			})
 		}
 		for _, s := range got {
 			if s.Tenant != t || s.Provider != e.Key() {
@@ -323,8 +344,11 @@ type rollback struct {
 	key         string
 	previous    vault.Credential
 	hadPrevious bool
-	created     []provider.Subscription // returned by the registrar, and not an existing row unchanged
-	newRows     []string                // ids of the rows this call inserted
+	// created is what the registrar returned that no existing row records, relabelled with this
+	// call's tenant and provider; shared counts the ones an existing row records, which are left.
+	created []provider.Subscription
+	shared  int
+	newRows []string // ids of the rows this call inserted
 }
 
 // undo reverses what the completion did and returns cause, with a word added for whatever could
@@ -351,15 +375,20 @@ func (rb *rollback) undo(ctx context.Context, cause error) error {
 	} else if err = rb.c.vault.Revoke(ctx, rb.t, rb.key); errors.Is(err, vault.ErrNotFound) {
 		err = nil
 	}
-	switch {
-	case left > 0 && err != nil:
-		return fmt.Errorf("%w (and %d webhooks or rows this call created, and the credential stored before, could not be put back)", cause, left)
-	case left > 0:
-		return fmt.Errorf("%w (and %d webhooks or rows this call created could not be removed again: check the provider's webhook list)", cause, left)
-	case err != nil:
-		return fmt.Errorf("%w (and the credential stored before could not be put back)", cause)
+	var notes []string
+	if left > 0 {
+		notes = append(notes, fmt.Sprintf("%d webhooks or rows this call created could not be removed again: check the provider's webhook list", left))
 	}
-	return cause
+	if err != nil {
+		notes = append(notes, "the credential stored before could not be put back")
+	}
+	if rb.shared > 0 {
+		notes = append(notes, fmt.Sprintf("%d webhooks the registrar returned were left in place, because another row of this tenant records them", rb.shared))
+	}
+	if len(notes) == 0 {
+		return cause
+	}
+	return fmt.Errorf("%w (and %s)", cause, strings.Join(notes, "; and "))
 }
 
 // remove deletes a connection: every subscription is deregistered at the provider and then its row

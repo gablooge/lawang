@@ -32,10 +32,42 @@ func TestARegistrarsSubscriptionForAnotherTenantOrProviderIsNotStored(t *testing
 			e := setup(t)
 			tok := e.issue(tenantA)
 			e.want(e.create(tok, regKey), http.StatusCreated, "create")
-			e.reg.set(func(r *registrar) { r.tamper = tamper })
-			e.want(e.complete(tok, regKey, map[string]string{"token": goodToken}), http.StatusBadGateway, "complete")
+			// Tenant B holds a credential of its own, so that using it by mistake would succeed and
+			// be seen, rather than fail quietly.
+			cred, err := vault.NewCredential(map[string]string{"token": goodToken})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.v.Store(e.ctx, tenantB, regKey, cred); err != nil {
+				t.Fatal(err)
+			}
+			rv := &recordingVault{Vault: e.v}
+			h := e.handlerWith(rv)
+			e.reg.set(func(r *registrar) { r.tamper = tamper; r.v = rv })
+			r := e.doOn(h, tok, http.MethodPost, "/v1/connections/"+regKey+"/complete",
+				map[string]any{"credential": map[string]string{"token": goodToken}})
+			e.want(r, http.StatusBadGateway, "complete")
 			if n := e.adminCount("SELECT count(*) FROM lawang.subscriptions"); n != 0 {
 				t.Errorf("%d rows were stored from a registrar that returned %s's subscription", n, name)
+			}
+			// The undo still removes both webhooks, which were made with tenant A's credential,
+			// and it does so as tenant A and this provider, whatever the registrar labelled them.
+			e.reg.mu.Lock()
+			deregistered := slices.Clone(e.reg.deregistered)
+			e.reg.mu.Unlock()
+			if len(deregistered) != 2 {
+				t.Errorf("%d deregistrations, want both webhooks undone", len(deregistered))
+			}
+			for _, s := range deregistered {
+				if s.Tenant != tenantA || s.Provider != regKey {
+					t.Errorf("the undo deregistered %v as tenant %s, provider %s, on a request authenticated as %s",
+						s.Resource, s.Tenant, s.Provider, tenantA)
+				}
+			}
+			for _, read := range rv.reads() {
+				if read != tenantA {
+					t.Errorf("the vault was read for tenant %s on a request authenticated as %s", read, tenantA)
+				}
 			}
 		})
 	}
@@ -76,8 +108,11 @@ func TestARegistrationTheTableRefusesIsAConflictAndNotAnOutage(t *testing.T) {
 	e.want(e.complete(tok, regKey, map[string]string{"token": goodToken}), http.StatusOK, "the retry")
 }
 
-// TestAnUpdatedRowIsNotUndone. On a re-registration the rows that already existed and come back
-// unchanged are not this call's to undo: deregistering them would disconnect a working workspace.
+// TestAnUpdatedRowIsNotUndone. On a re-registration a webhook an existing row records is that
+// row's, and the undo leaves it whatever happened: one that came back as an unchanged update in
+// place, and one the registrar returned for a new workspace while another row already carries it,
+// which is exactly what the 409 is. Deregistering that one would delete ws1's live webhook at the
+// provider while ws1's row and the connection still read active. The error says it was left.
 func TestAnUpdatedRowIsNotUndone(t *testing.T) {
 	t.Parallel()
 	e := setup(t)
@@ -94,9 +129,13 @@ func TestAnUpdatedRowIsNotUndone(t *testing.T) {
 			}
 		}
 	})
-	e.want(e.complete(tok, regKey, map[string]string{"token": goodToken}), http.StatusConflict, "complete again")
-	if got := e.reg.deregisteredResources(); !slices.Equal(got, []string{"ws3"}) {
-		t.Errorf("deregistered %v, want only ws3, which this call created", got)
+	r := e.complete(tok, regKey, map[string]string{"token": goodToken})
+	e.want(r, http.StatusConflict, "complete again")
+	if got := e.reg.deregisteredResources(); len(got) != 0 {
+		t.Errorf("deregistered %v, want nothing: every webhook returned is one a kept row records", got)
+	}
+	if msg := r.errorText(t); !strings.Contains(msg, "1 webhooks the registrar returned were left in place") {
+		t.Errorf("error %q, want it to say the shared webhook was left", msg)
 	}
 	if n := e.subscriptionCount(tenantA); n != 2 {
 		t.Errorf("%d rows, want ws1 and ws2 kept", n)
@@ -104,6 +143,44 @@ func TestAnUpdatedRowIsNotUndone(t *testing.T) {
 	if c := e.connection(tok); c.State != operator.StateActive {
 		t.Errorf("the connection is %s, want it still active", c.State)
 	}
+}
+
+// TestAnUndoThatFailsSaysWhatItLeft. The error is the only record of what a failed undo left
+// behind, so each thing it could not do is in it: a webhook it could not deregister, and a
+// credential it could not put back.
+func TestAnUndoThatFailsSaysWhatItLeft(t *testing.T) {
+	t.Parallel()
+	t.Run("a webhook", func(t *testing.T) {
+		t.Parallel()
+		e := setup(t)
+		tok := e.issue(tenantA)
+		e.want(e.create(tok, regKey), http.StatusCreated, "create")
+		e.reg.set(func(r *registrar) {
+			r.tamper = func(s *provider.Subscription) { s.External = "ext-shared" }
+			r.deregisterErr = errors.New("the provider is down")
+		})
+		r := e.complete(tok, regKey, map[string]string{"token": goodToken})
+		e.want(r, http.StatusConflict, "complete")
+		if msg := r.errorText(t); !strings.Contains(msg, "2 webhooks or rows this call created could not be removed again") {
+			t.Errorf("error %q, want it to say what was left at the provider", msg)
+		}
+	})
+	t.Run("the credential", func(t *testing.T) {
+		t.Parallel()
+		e := setup(t)
+		tok := e.issue(tenantA)
+		e.want(e.create(tok, regKey), http.StatusCreated, "create")
+		e.want(e.complete(tok, regKey, map[string]string{"token": goodToken}), http.StatusOK, "complete")
+		// A vault that takes the new credential and then refuses the put-back.
+		fv := &failingVault{Vault: e.v, failStoreAfter: 1}
+		h := e.handlerWith(fv)
+		r := e.doOn(h, tok, http.MethodPost, "/v1/connections/"+regKey+"/complete",
+			map[string]any{"credential": map[string]string{"token": "a-token-the-provider-refuses"}})
+		e.want(r, http.StatusBadRequest, "complete with a refused token")
+		if msg := r.errorText(t); !strings.Contains(msg, "the credential stored before could not be put back") {
+			t.Errorf("error %q, want it to say the credential was not put back", msg)
+		}
+	})
 }
 
 // TestARefusedTokenDoesNotReplaceAWorkingOne. Re-running "lawang connect" is documented as safe.

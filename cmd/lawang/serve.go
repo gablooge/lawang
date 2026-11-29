@@ -51,11 +51,7 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	//
 	// The drain is not wired yet ("lawang worker" is not built), so a delivery accepted here waits
 	// in the outbox until it is: that is what the outbox is for.
-	if cfg.InsecureProviderAPIs {
-		// Loud on purpose: every tenant's ClickUp token now travels in the clear if the URL is http.
-		logger.Warn("LAWANG_INSECURE_PROVIDER_APIS is true: a provider API URL may be plain http, and tenants' tokens are sent over it unencrypted",
-			"clickup_api_url", cfg.ClickUpAPIURL)
-	}
+	warnInsecureProviderAPIs(cfg, logger)
 	cu, err := newClickUp(cfg, v)
 	if err != nil {
 		return err
@@ -83,6 +79,17 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		return listenError(ctx, err)
 	}
 	return serveOn(ctx, ln, handler, logger)
+}
+
+// warnInsecureProviderAPIs logs, once at start, that LAWANG_INSECURE_PROVIDER_APIS is set. It is
+// loud on purpose: it is the only trace an operator gets that every tenant's ClickUp token may be
+// travelling in the clear. The URL is logged too; config holds it to an origin, so it carries no
+// credential.
+func warnInsecureProviderAPIs(cfg config.Config, logger *slog.Logger) {
+	if cfg.InsecureProviderAPIs {
+		logger.Warn("LAWANG_INSECURE_PROVIDER_APIS is true: a provider API URL may be plain http, and tenants' tokens are sent over it unencrypted",
+			"clickup_api_url", cfg.ClickUpAPIURL)
+	}
 }
 
 // newClickUp is the ClickUp provider serve registers. It hydrates with each tenant's token from

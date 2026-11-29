@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gablooge/lawang/internal/provider"
 	"github.com/gablooge/lawang/internal/provider/clickup"
@@ -260,6 +261,31 @@ func TestTheCleanupOutlivesTheCallersContext(t *testing.T) {
 	}
 	if hooks := fake.Webhooks(); len(hooks) != 0 {
 		t.Errorf("ClickUp still holds %v: the cleanup ran on the caller's dead context", hooks)
+	}
+}
+
+// TestAWaitEndsWithItsContext. A registration waits for the rate limiter, and only its context
+// ends that wait: once hydration shares the bucket, a waiter can sit far longer than one refill.
+// The bucket here is empty and its clock frozen, so no token ever comes, and the wait must still
+// return the context's error, promptly. Per minute 1 means a refill takes a minute, so a wait that
+// ignored its context would run past the test's own deadline.
+func TestAWaitEndsWithItsContext(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- clickup.WaitOnAnEmptyBucket(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("wait = %v, want the context's own error", err)
+		}
+		if waited := time.Since(start); waited > 5*time.Second {
+			t.Errorf("wait returned after %v, long after its context ended", waited)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("wait did not return after its context ended")
 	}
 }
 

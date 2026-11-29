@@ -249,23 +249,27 @@ func TestM2ReRegisteringDoesNotDuplicateTheSubscription(t *testing.T) {
 // the time its row is written, so a row the table refuses must take the webhook with it: one left
 // behind posts deliveries that no row records, and against this fake (as possibly against ClickUp)
 // it also refuses the retry as a duplicate.
+//
+// The refusal is a CHECK added for the test, which refuses the row of this workspace and nothing
+// else. A conflict on the registration id would not do: the id it collides on is one another row
+// records, and the undo leaves such a webhook alone (TestAnUpdatedRowIsNotUndone).
 func TestM2ARegistrationTheTableRefusesLeavesNoWebhookAtClickUp(t *testing.T) {
 	t.Parallel()
 	e := setupM2(t)
-	// A row of this tenant already carrying the webhook id the fake will mint next, on another
-	// workspace, which subscriptions_one_registration_per_tenant refuses beside the new row.
 	conn, err := pgx.Connect(e.ctx, e.tdb.AdminURL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close(e.ctx) }()
-	if _, err := conn.Exec(e.ctx, `INSERT INTO lawang.subscriptions (id, tenant_id, provider, resource, workspace_id, external_id, secret)
-		VALUES ('01JBLOCKINGROWAAAAAAAAAAAA', $1, 'clickup', 'another-workspace', '', 'wh-0001', '\x01')`, m2Tenant.String()); err != nil {
+	if _, err := conn.Exec(e.ctx, `ALTER TABLE lawang.subscriptions ADD CONSTRAINT m2_refuses_this_workspace CHECK (resource <> '`+e.team+`')`); err != nil {
 		t.Fatal(err)
 	}
 	e.mustCall(http.MethodPost, "/v1/connections", operator.CreateRequest{Provider: clickup.Key}, http.StatusCreated)
-	e.mustCall(http.MethodPost, "/v1/connections/clickup/complete",
-		operator.CompleteRequest{Credential: map[string]string{clickup.TokenField: m2ClickUpAuth}}, http.StatusConflict)
+	status, _ := e.call(http.MethodPost, "/v1/connections/clickup/complete",
+		operator.CompleteRequest{Credential: map[string]string{clickup.TokenField: m2ClickUpAuth}})
+	if status < 400 {
+		t.Fatalf("the completion answered %d with its row refused", status)
+	}
 	if hooks := e.clickup.Webhooks(); len(hooks) != 0 {
 		t.Errorf("ClickUp holds %v, and no row records them", hooks)
 	}
@@ -273,9 +277,9 @@ func TestM2ARegistrationTheTableRefusesLeavesNoWebhookAtClickUp(t *testing.T) {
 		t.Errorf("the created webhook was deleted %d times, want once", n)
 	}
 
-	// Once the collision is gone the retry completes, and ClickUp holds exactly the webhook a row
+	// Once the refusal is gone the retry completes, and ClickUp holds exactly the webhook a row
 	// records.
-	if _, err := conn.Exec(e.ctx, `DELETE FROM lawang.subscriptions WHERE id = '01JBLOCKINGROWAAAAAAAAAAAA'`); err != nil {
+	if _, err := conn.Exec(e.ctx, `ALTER TABLE lawang.subscriptions DROP CONSTRAINT m2_refuses_this_workspace`); err != nil {
 		t.Fatal(err)
 	}
 	e.connect()
