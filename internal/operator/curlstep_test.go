@@ -77,6 +77,8 @@ func TestCurlStepTakesOnlyTheShapesTheReferenceUses(t *testing.T) {
 		{"two values in one printf", `printf '{"a":"%s","b":"%s"}' "$CLICKUP_TOKEN" | curl -sS --data-binary @- "$LAWANG_API_URL/v1/sink"`, "one %s"},
 		{"a pipe curl does not read", `printf '{"t":"%s"}' "$CLICKUP_TOKEN" | curl -sS ` + auth + ` "$LAWANG_API_URL/v1/health"`, "does not read it"},
 		{"a body from a file", `curl -sS ` + auth + ` --data-binary @sink.json "$LAWANG_API_URL/v1/sink"`, word},
+		{"a body on stdin with nothing piped in", `curl -sS ` + auth + ` --data-binary @- "$LAWANG_API_URL/v1/sink"`, word},
+		{"curl followed by a tab", "curl\t-sS " + auth + ` "$LAWANG_API_URL/v1/health"`, "a step is curl, or printf piped to curl"},
 		{"no URL", `curl -sS ` + auth, "names no"},
 		{"two URLs", `curl -sS ` + auth + ` "$LAWANG_API_URL/v1/health" "$LAWANG_API_URL/v1/providers"`, word},
 	} {
@@ -121,19 +123,80 @@ func TestTheOrderOfTimestampsIsCompared(t *testing.T) {
 	}
 }
 
-// TestASetupLineSendsNoRequestButCurls covers the sh lines that are not steps: an HTTP client
-// other than curl there would send a request no step rule holds.
-func TestASetupLineSendsNoRequestButCurls(t *testing.T) {
+// TestEveryShLineIsAStepOrASetupLine holds classifyLine: which sh lines are steps (they run curl,
+// however its name is spelled, so curlStep must take them) and which are setup lines, and the
+// setup lines it refuses, each for its reason.
+func TestEveryShLineIsAStepOrASetupLine(t *testing.T) {
 	t.Parallel()
-	for cmd, want := range map[string]string{
-		`export LAWANG_API_URL=http://localhost:8080`:                                     "",
-		`printf 'Authorization: Bearer %s\n' "$LAWANG_OPERATOR_TOKEN" > "$LAWANG_AUTH"`:   "",
-		`wget --header="Authorization: Bearer $LAWANG_OPERATOR_TOKEN" http://x/v1/health`: "wget",
-		`printf x | nc localhost 8080`:                                                    "nc",
-		`export X="$(http GET localhost:8080/v1/health)"`:                                 "http",
+	for _, tc := range []struct {
+		line string
+		step bool
+	}{
+		// The setup lines the reference has.
+		{`export LAWANG_OPERATOR_TOKEN="$(lawang operator issue acme)"`, false},
+		{`export LAWANG_API_URL=http://localhost:8080`, false},
+		{`umask 077`, false},
+		{`LAWANG_AUTH="$(mktemp)"`, false},
+		{`printf 'Authorization: Bearer %s\n' "$LAWANG_OPERATOR_TOKEN" > "$LAWANG_AUTH"`, false},
+		// Prose that names a client is not a command that runs one.
+		{`echo "start the http server first, then curl it"`, false},
+		// The steps, and curl however it is reached.
+		{`curl -sS "$LAWANG_API_URL/v1/health"`, true},
+		{`printf '{"t":"%s"}' "$CLICKUP_TOKEN" | curl -sS --data-binary @- "$LAWANG_API_URL/v1/sink"`, true},
+		{"curl\t-sS \"$LAWANG_API_URL/v1/health\"", true},
+		{`/usr/bin/curl -sS "$LAWANG_API_URL/v1/health"`, true},
+		{`X=1 curl -sS "$LAWANG_API_URL/v1/health"`, true},
+		{`export X="$(curl -sS "$LAWANG_API_URL/v1/health")"`, true},
+		{"export X=\"`curl -sS \"$LAWANG_API_URL/v1/health\"`\"", true},
+		{`true; curl -sS "$LAWANG_API_URL/v1/health"`, true},
 	} {
-		if got := otherHTTPClient(cmd); got != want {
-			t.Errorf("%s: found %q, want %q", cmd, got, want)
+		step, err := classifyLine(tc.line)
+		if err != nil || step != tc.step {
+			t.Errorf("%s: step %v, %v; want step %v and no error", tc.line, step, err, tc.step)
+		}
+	}
+
+	for _, tc := range []struct{ name, line, says string }{
+		{"a quoted curl", `'curl' -sS -H "Authorization: Bearer $LAWANG_OPERATOR_TOKEN" "$LAWANG_API_URL/v1/health"`, "is quoted"},
+		{"a double-quoted curl", `"curl" -sS "$LAWANG_API_URL/v1/health"`, "is quoted"},
+		{"curl through a variable", `C=curl; $C -sS -H "Authorization: Bearer $LAWANG_OPERATOR_TOKEN" "$LAWANG_API_URL/v1/health"`, "named by a variable"},
+		{"curl through a braced variable", `"${C}" -sS "$LAWANG_API_URL/v1/health"`, "named by a variable"},
+		{"wget", `wget --header="Authorization: Bearer $LAWANG_OPERATOR_TOKEN" http://x/v1/health`, "wget is run here"},
+		{"wget by path", `/usr/bin/wget -q http://x/v1/health`, "wget is run here"},
+		{"wget behind sudo", `sudo wget -q http://x/v1/health`, "wget is run here"},
+		{"nc in a pipe", `printf x | nc localhost 8080`, "nc is run here"},
+		{"httpie in a substitution", `export X="$(http GET localhost:8080/v1/health)"`, "http is run here"},
+		{"bash's /dev/tcp", `exec 3<>/dev/tcp/localhost/8080`, "/dev/tcp"},
+		{"the operator token elsewhere", `echo "$LAWANG_OPERATOR_TOKEN" > token.txt`, "only the printf"},
+	} {
+		if _, err := classifyLine(tc.line); err == nil || !strings.Contains(err.Error(), tc.says) {
+			t.Errorf("%s: %v, want it refused because it says %q", tc.name, err, tc.says)
+		}
+	}
+}
+
+// TestTheReferenceParserRefusesWhatClassifyLineRefuses drives parseReference with small
+// references, so that its use of classifyLine and curlStep is held too, and not only the two
+// functions on their own.
+func TestTheReferenceParserRefusesWhatClassifyLineRefuses(t *testing.T) {
+	t.Parallel()
+	const fence = "```"
+	step := fence + "sh\ncurl -sS -H @\"$LAWANG_AUTH\" \"$LAWANG_API_URL/v1/health\"\n" + fence + "\n\n" +
+		"<!-- response: GET /v1/health 200 -->\n" + fence + "json\n{\"status\":\"ok\",\"tenant\":\"acme\"}\n" + fence + "\n"
+	steps, err := parseReference(strings.NewReader(step))
+	if err != nil || len(steps) != 1 || steps[0].target != "/v1/health" || !steps[0].auth {
+		t.Fatalf("the control: %+v, %v; want the one step", steps, err)
+	}
+	for name, tc := range map[string]struct{ text, says string }{
+		"a wget setup line": {fence + "sh\nwget -q http://x/v1/health\n" + fence + "\n" + step, "2: wget is run here"},
+		"a quoted curl":     {fence + "sh\n'curl' -sS \"$LAWANG_API_URL/v1/health\"\n" + fence + "\n" + step, "2: the program 'curl' is quoted"},
+		"a curl step the parser refuses": {strings.Replace(step, `-H @"$LAWANG_AUTH"`, `-H "Authorization: Bearer $LAWANG_OPERATOR_TOKEN"`, 1),
+			"2: the curl command names $LAWANG_OPERATOR_TOKEN"},
+		"a step with no example": {fence + "sh\ncurl -sS \"$LAWANG_API_URL/v1/health\"\n" + fence + "\n" + fence + "sh\numask 077\n" + fence + "\n",
+			"a curl command with no response marker"},
+	} {
+		if _, err := parseReference(strings.NewReader(tc.text)); err == nil || !strings.Contains(err.Error(), tc.says) {
+			t.Errorf("%s: %v, want it refused saying %q", name, err, tc.says)
 		}
 	}
 }

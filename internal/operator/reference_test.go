@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"reflect"
 	"regexp"
 	"slices"
@@ -123,14 +125,125 @@ var httpClients = map[string]bool{
 	"nc": true, "ncat": true, "socat": true, "telnet": true,
 }
 
-// otherHTTPClient returns the first command of a sh line that is an HTTP client other than curl.
-func otherHTTPClient(cmd string) string {
-	for _, w := range strings.FieldsFunc(cmd, func(r rune) bool { return strings.ContainsRune(" \t|;&()`$\"'", r) }) {
-		if httpClients[w] {
-			return w
+// commandWrappers run the command that follows them, so the program is the word after.
+var commandWrappers = map[string]bool{
+	"sudo": true, "env": true, "command": true, "exec": true, "time": true, "nohup": true,
+	"xargs": true, "builtin": true, "doas": true,
+}
+
+// shellCommands splits a sh line into the commands it runs: at an unquoted ; | & ( ) or newline,
+// and at a $( or a backtick even inside double quotes, which run a command there too. Text inside
+// single quotes is literal and never starts one. A substitution's command is returned on its own,
+// and the command around it goes on, with the word "<subst>" where the substitution was.
+func shellCommands(line string) []string {
+	type frame struct {
+		cur      strings.Builder
+		quote    rune // the quote open in this frame
+		backtick bool // the frame is a backtick substitution, closed by the next backtick
+	}
+	var out []string
+	stack := []*frame{{}}
+	top := func() *frame { return stack[len(stack)-1] }
+	flush := func(f *frame) {
+		if s := strings.TrimSpace(f.cur.String()); s != "" {
+			out = append(out, s)
+		}
+		f.cur.Reset()
+	}
+	open := func(backtick bool) { stack = append(stack, &frame{backtick: backtick}) }
+	closeSub := func() {
+		f := top()
+		flush(f)
+		stack = stack[:len(stack)-1]
+		top().cur.WriteString("<subst>")
+	}
+	rs := []rune(line)
+	for i := 0; i < len(rs); i++ {
+		r, f := rs[i], top()
+		switch {
+		case f.quote == '\'':
+			if r == '\'' {
+				f.quote = 0
+			}
+			f.cur.WriteRune(r)
+		case r == '`' && f.backtick && len(stack) > 1:
+			closeSub()
+		case r == '`':
+			open(true)
+		case r == '$' && i+1 < len(rs) && rs[i+1] == '(':
+			open(false)
+			i++
+		case r == ')' && f.quote == 0 && !f.backtick && len(stack) > 1:
+			closeSub()
+		case f.quote == '"':
+			if r == '"' {
+				f.quote = 0
+			}
+			f.cur.WriteRune(r)
+		case r == '\'' || r == '"':
+			f.quote = r
+			f.cur.WriteRune(r)
+		case strings.ContainsRune(";|&()\n", r):
+			flush(f)
+		default:
+			f.cur.WriteRune(r)
 		}
 	}
+	for len(stack) > 1 {
+		closeSub()
+	}
+	flush(top())
+	return out
+}
+
+// programOf returns the word in a command's program position, after any NAME=value assignments
+// and wrappers such as sudo or env, or "" for a command that is only assignments.
+func programOf(command string) string {
+	for _, w := range strings.FieldsFunc(command, func(r rune) bool { return r == ' ' || r == '\t' }) {
+		if i := strings.IndexByte(w, '='); i > 0 && !strings.ContainsAny(w[:i], `'"$`) {
+			continue // an assignment
+		}
+		if commandWrappers[w] {
+			continue
+		}
+		return w
+	}
 	return ""
+}
+
+// operatorTokenSetup is the one setup line that may name the operator token: it writes the header
+// file, with printf, a builtin, so the token is in no process list.
+var operatorTokenSetup = regexp.MustCompile(`^printf '[^']*' "\$LAWANG_OPERATOR_TOKEN" > "\$LAWANG_AUTH"$`)
+
+// classifyLine decides what one logical sh line of the reference is: a step (it runs curl, and
+// curlStep must then take it), or a setup line, which sends no request. It refuses a line that runs
+// an HTTP client other than curl, reaches the network through bash's /dev/tcp, runs a program named
+// by a variable or a quoted word (which could be curl spelled so that nothing reads it as a step),
+// or names the operator token anywhere but the line that writes the header file.
+func classifyLine(line string) (step bool, err error) {
+	if strings.Contains(line, "/dev/tcp/") || strings.Contains(line, "/dev/udp/") {
+		return false, fmt.Errorf("the line opens a socket through /dev/tcp or /dev/udp: %s", line)
+	}
+	for _, c := range shellCommands(line) {
+		p := programOf(c)
+		switch {
+		case p == "":
+		case strings.ContainsAny(p, "$`"):
+			return false, fmt.Errorf("the program %s is named by a variable, so no reader can tell what runs: %s", p, line)
+		case strings.ContainsAny(p, `'"\`):
+			return false, fmt.Errorf("the program %s is quoted, which hides what runs: %s", p, line)
+		case path.Base(p) == "curl":
+			step = true
+		case httpClients[path.Base(p)]:
+			return false, fmt.Errorf("%s is run here, and the reference makes its requests with curl only, "+
+				"which this test reads: %s", path.Base(p), line)
+		}
+	}
+	if !step && strings.Contains(line, "$LAWANG_OPERATOR_TOKEN") && !operatorTokenSetup.MatchString(line) {
+		return false, fmt.Errorf("the operator token is named here, and only the printf that writes "+
+			"\"$LAWANG_AUTH\" may name it: %s", line)
+	}
+	return step, nil
 }
 
 // curlStep reads the request out of one logical curl command line. It refuses every curl option
@@ -220,9 +333,8 @@ func curlStep(cmd string) (readmeStep, error) {
 	return s, nil
 }
 
-// readmeSteps parses every step of the reference, in order. A sh block with a curl command in it
-// must be followed by a response marker and a json block before anything else that is fenced, and
-// a marker must follow a curl command.
+// readmeSteps parses the reference, docs/api/README.md, failing the test on anything
+// parseReference refuses.
 func readmeSteps(t *testing.T) []readmeStep {
 	t.Helper()
 	f, err := os.Open(readmeFile)
@@ -230,6 +342,18 @@ func readmeSteps(t *testing.T) []readmeStep {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
+	steps, err := parseReference(f)
+	if err != nil {
+		t.Fatalf("README.md:%v", err)
+	}
+	return steps
+}
+
+// parseReference reads every step of a reference, in order. A sh block with a curl command in it
+// must be followed by a response marker and a json block before anything else that is fenced, and
+// a marker must follow a curl command. Every other sh line goes through classifyLine. An error
+// starts with the line number it is about.
+func parseReference(r io.Reader) ([]readmeStep, error) {
 	var (
 		steps   []readmeStep
 		pending *readmeStep // a curl command whose marker has not been read yet
@@ -238,7 +362,7 @@ func readmeSteps(t *testing.T) []readmeStep {
 		logical string      // a sh line being continued
 		n       int
 	)
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		n++
 		line := sc.Text()
@@ -249,10 +373,10 @@ func readmeSteps(t *testing.T) []readmeStep {
 				fence = "text"
 			}
 			if marked != nil && fence != "json" {
-				t.Fatalf("README.md:%d: a response marker is followed by a %s block, not json", marked.line, fence)
+				return nil, fmt.Errorf("%d: a response marker is followed by a %s block, not json", marked.line, fence)
 			}
 			if marked == nil && pending != nil {
-				t.Fatalf("README.md:%d: a curl command with no response marker after it", n)
+				return nil, fmt.Errorf("%d: a curl command with no response marker after it", n)
 			}
 		case fence != "" && line == "```":
 			if fence == "json" && marked != nil {
@@ -273,19 +397,19 @@ func readmeSteps(t *testing.T) []readmeStep {
 			if strings.HasPrefix(cmd, "#") {
 				continue
 			}
-			if c := otherHTTPClient(cmd); c != "" {
-				t.Fatalf("README.md:%d: %s is run here, and the reference makes its requests with curl only, "+
-					"which this test reads: %s", n, c, cmd)
+			step, err := classifyLine(cmd)
+			if err != nil {
+				return nil, fmt.Errorf("%d: %w", n, err)
 			}
-			if !strings.Contains(cmd, "curl ") {
+			if !step {
 				continue
 			}
 			if pending != nil {
-				t.Fatalf("README.md:%d: two curl commands in one step", n)
+				return nil, fmt.Errorf("%d: two curl commands in one step", n)
 			}
 			s, err := curlStep(cmd)
 			if err != nil {
-				t.Fatalf("README.md:%d: %v", n, err)
+				return nil, fmt.Errorf("%d: %w", n, err)
 			}
 			pending = &s
 		case fence == "":
@@ -294,7 +418,7 @@ func readmeSteps(t *testing.T) []readmeStep {
 				continue
 			}
 			if pending == nil {
-				t.Fatalf("README.md:%d: a response marker with no curl command before it", n)
+				return nil, fmt.Errorf("%d: a response marker with no curl command before it", n)
 			}
 			pending.line = n
 			pending.annotated = m[1] + " " + m[2]
@@ -303,12 +427,12 @@ func readmeSteps(t *testing.T) []readmeStep {
 		}
 	}
 	if err := sc.Err(); err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	if pending != nil || marked != nil {
-		t.Fatal("README.md ends inside a step")
+		return nil, fmt.Errorf("%d: the reference ends inside a step", n)
 	}
-	return steps
+	return steps, nil
 }
 
 // TestTheReferenceExamplesAreWhatTheSpecSays holds every step of the reference to the spec: the
