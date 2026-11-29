@@ -478,7 +478,10 @@ token, and the lookup runs before any tenant is bound, so it is the resolver's: 
 reads two columns of `operator_credentials` and nothing else there. A request without exactly one
 well-formed, held credential is a 401 before anything else about it is read, and no path, query or
 body of `/v1` can name a tenant. The sentinel tenant can hold none, by a foreign key to `tenants`,
-which refuses it ([ADR 17](adr/0017-operator-api.md)).
+which refuses it ([ADR 17](adr/0017-operator-api.md)). The endpoints, bodies, errors and status codes are specified
+in [`docs/api/openapi.yaml`](api/openapi.yaml), with a reference and `curl` examples in
+[`docs/api/README.md`](api/README.md); a test in `internal/operator` fails when the routes the API
+mounts and the spec disagree.
 
 **Nothing a sender writes may reach a signature base string.** Some schemes sign more than the
 body: HubSpot v3 signs the request method, the full public request URI, the body and a timestamp
@@ -1354,4 +1357,5 @@ Each of these came from a real defect or a near miss in the Python predecessor.
 | Metrics | `github.com/prometheus/client_golang` |
 | Tests | standard `testing`, `testcontainers-go` for Postgres |
 | JSON Schema validation | `github.com/santhosh-tekuri/jsonschema/v6`, in tests only: pure Go, draft 2020-12, asserts formats on request, and the one module it builds with (`golang.org/x/text`) was already in the module graph. The `lawang` binary does not link it. Production code validates with `record.Validate`, which the tests hold equal to the schema. It stays test-only: the strict stub sink of B09 decodes with `internal/record`'s strict decoder instead of compiling the schema, which also gives it the three rules no schema can state |
+| YAML | `go.yaml.in/yaml/v3`, in tests only: it reads the OpenAPI spec of the `/v1` API (`docs/api/openapi.yaml`) so that `internal/operator`'s tests can hold the routes, the statuses and the bodies to it. It was already in the module graph (testify requires it), so `go.sum` did not change, and the `lawang` binary does not link it. The spec is checked against the OpenAPI 3.1 meta-schemas with the JSON Schema validator above, from copies in `internal/operator/testdata`, so nothing is fetched. The standard library has no YAML reader, and writing the spec as JSON instead would make the one document people read by hand the hardest one to read |
 | MCP (later) | `github.com/modelcontextprotocol/go-sdk` |

@@ -287,16 +287,19 @@ func (e *env) do(token, method, path string, body any) response {
 // doOn is do, served by h.
 func (e *env) doOn(h http.Handler, token, method, path string, body any) response {
 	e.t.Helper()
-	var rd io.Reader = http.NoBody
+	var raw []byte
 	switch b := body.(type) {
 	case nil:
 	case string:
-		rd = bytes.NewBufferString(b)
+		raw = []byte(b)
 	default:
-		raw, err := json.Marshal(b)
-		if err != nil {
+		var err error
+		if raw, err = json.Marshal(b); err != nil {
 			e.t.Fatal(err)
 		}
+	}
+	var rd io.Reader = http.NoBody
+	if body != nil {
 		rd = bytes.NewReader(raw)
 	}
 	req := httptest.NewRequestWithContext(e.ctx, method, "http://lawang.test"+path, rd)
@@ -305,7 +308,10 @@ func (e *env) doOn(h http.Handler, token, method, path string, body any) respons
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	return response{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes()}
+	r := response{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes()}
+	// Every answer a test sees is also held to docs/api/openapi.yaml (openapi_test.go).
+	checkAgainstSpec(e.t, method, path, raw, r)
+	return r
 }
 
 func (e *env) want(r response, status int, what string) {
