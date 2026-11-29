@@ -111,8 +111,10 @@ func NewRenewal(db *store.DB, reg *provider.Registry, opts RenewalOptions) (*Ren
 // the middle of one: each runs to its end under a context of its own, bounded by Timeout.
 //
 // session is the sweep lock's session (store.WithSweepLock). Each subscription is renewed holding
-// its connection's lock on it, so that the operator API cannot delete the connection in the middle
-// of a renewal: a deletion waits until the renewal is written, and then deregisters what it wrote.
+// its connection's lock on it, so that, while that lock's session lives, the operator API cannot
+// delete the connection in the middle of a renewal: a deletion waits until the renewal is written,
+// and then deregisters what it wrote. A lost session frees the lock under the renewal (ADR 20,
+// decision 4, and #75 for the fence).
 // A connection whose lock is held (it is being deleted) is skipped and left due, for a later pass.
 func (r *Renewal) Pass(ctx context.Context, session *store.Session) error {
 	if session == nil {

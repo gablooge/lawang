@@ -255,8 +255,12 @@ paths:
         renewal's lock session lives; if the worker loses it in the middle of a renewal, a deletion
         can overlap it and one webhook can be left at the provider that no row records, so check
         the provider's webhook list after the worker reports a lost sweep lock. 503 here also means
-        the deletion waited longer than the request for a slow renewal, or lost its own lock part
-        of the way through ("run the request again"); either is safe to repeat.
+        the deletion waited longer than the request for a slow renewal, or that its own lock was
+        lost and the loss was noticed before it finished ("run the request again"); either is safe
+        to repeat. A deletion whose lock is lost and that finishes before the loss is noticed (up to
+        ten seconds) answers 200, and a renewal running in that window can leave one webhook that
+        no row records and that repeating the request cannot remove; the fence for that is issue
+        #75's.
 
         **Slack: uninstall the app from the workspace as well.** Lawang registers nothing per
         workspace at Slack, so nothing is deregistered there: the deployment's Slack app keeps

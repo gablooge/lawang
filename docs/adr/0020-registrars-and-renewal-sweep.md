@@ -135,11 +135,32 @@ on until the pass returns, not until it is cancelled; otherwise the server would
 session after three checks and free the connection lock under the renewal (the round 2 review of
 #95, probe P2). `TestAShutdownInTheMiddleOfARenewalKeepsTheConnectionLocked` holds it.
 
-**The guarantee has the same edge as decision 3's.** If that session is lost in the middle of a renewal (its backend terminated, or a partition longer than three lock checks), the lock is free while the renewal runs on, and a deletion can then overlap that one renewal and leave one webhook that no row records and Lawang can no longer remove: it leaks a webhook and no data, because its deliveries are parked as unowned, but an operator who sees the sweep report a lost lock should check the provider's webhook list. Closing that needs a fence the deletion checks in the database, which is recorded on #75.
+**The guarantee has the same edge as decision 3's, from either side.** If either side's lock
+session is lost while both are at work (its backend terminated, or a partition longer than three
+lock checks), the server frees the connection lock while the work goes on, and a renewal and a
+deletion can then overlap and leave one webhook that no row records and Lawang can no longer
+remove. It leaks a webhook and no data, because its deliveries are parked as unowned.
 
-A deletion whose own lock session is lost part of the way through is cut off and answered 503,
-"run the request again" (`store.ErrConnectionLockLost`); running it again is safe, because a row
-whose delete did not happen still records its webhook. A deletion that waits for a slow renewal
+- **The sweep's session is lost during a renewal** (the round 2 review of #95, probe P1): a
+  deletion runs under the renewal. The sweep reports the lost lock, so an operator who sees that
+  report should check the provider's webhook list.
+- **The deletion's own session is lost** (the round 3 review, probe P3). The deletion learns of it
+  only when a ping notices, up to two checks later (ten seconds at the default). If it notices
+  before its work returns, the work is cut off and the answer is 503, "run the request again"
+  (`store.ErrConnectionLockLost`), and running it again is safe, because a row whose delete did
+  not happen still records its webhook. **If the work returns first, the answer is 200**: in that
+  window the sweep can take the freed lock, find the webhook gone, create a new one and write it
+  over the row, and the deletion then deletes the row by its id and revokes the credential. The
+  new webhook is left with no row, repeating the DELETE finds no connection and cannot remove it,
+  and nothing is logged, because neither side saw an error.
+
+Closing both needs a fence the deletion checks in the database; both cases are recorded on #75,
+where it lands. Logging the lost lock when the deletion's work returns would be a small change:
+`holdSessionLock` already runs `pg_advisory_unlock_all()` on the lock's session after `fn`
+returns and ignores its error, and on a session that is gone that statement fails, so checking
+it would tell the loss apart. It would still answer 200, so it is left for the same item.
+
+A deletion that waits for a slow renewal
 (a renewal may take a minute, a request is given 25 seconds) is the same 503 and is repeated the
 same way, and each deletion waiting for the lock holds one database connection beyond
 `pool_max_conns` (one per tenant and provider per replica, because of the in-process lock).
