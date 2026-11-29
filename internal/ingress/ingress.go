@@ -516,7 +516,7 @@ func newMux(h *edge, routes []Route) (_ *http.ServeMux, err error) {
 // redirectRoot returns the only path from which net/http.ServeMux could answer a 307 redirect to
 // a pattern whose path is p, and whether there is one.
 //
-// The redirect (matchOrRedirect, net/http/server.go:2731 in Go 1.26.7) fires for a path that does
+// The redirect (matchOrRedirect, net/http/server.go:2807 in Go 1.27.4) fires for a path that does
 // not end in a slash when the same path plus a slash is an exact match for some pattern. That
 // path plus a slash has one segment more than the path, so the only candidate is p without its
 // last segment, whatever that segment is written as. How it is written does not matter here and
@@ -639,7 +639,7 @@ func canonicalPathOnly(next http.Handler) http.Handler {
 // one.
 //
 // What it must be given is r.URL.EscapedPath(), which is the string findHandler cleans
-// (net/http/server.go:2662 and 2680 in Go 1.26.7), and never the decoded r.URL.Path. The two
+// (net/http/server.go:2738 and 2756 in Go 1.27.4), and never the decoded r.URL.Path. The two
 // differ, and reading the decoded one refuses requests the mux would have delivered:
 // /ingress/fake%2f%2fx decodes to /ingress/fake//x, which is not canonical, while the escaped
 // form is, and the mux routes it to the handler with no redirect at all. It costs nothing today,

@@ -142,7 +142,9 @@ func (s *sealer) seal(t tenancy.ID, providerKey string, plaintext []byte) []byte
 	// produced, in one allocation, and the header is also in the authenticated data.
 	env := make([]byte, 0, headerLen+len(plaintext)+gcmOverhead)
 	env = append(env, header...)
-	return s.aead.Seal(env, nil, plaintext, aad(t, providerKey, header))
+	// G407 reads the nil as a hardcoded nonce. It is the empty nonce NewGCMWithRandomNonce
+	// requires (it panics on any other), and the nonce that is used is the random one it draws.
+	return s.aead.Seal(env, nil, plaintext, aad(t, providerKey, header)) //nolint:gosec // G407: see above
 }
 
 // open returns the plaintext of an envelope, or says which of the three ways it is not one.
