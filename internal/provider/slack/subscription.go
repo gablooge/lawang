@@ -31,7 +31,7 @@ var ErrBadRegistration = errors.New("slack: bad registration")
 //   - Secret is the app's signing secret. It is the same for every workspace the app is in,
 //     which is why two tenants connecting one workspace through ONE app both verify and the
 //     delivery is parked as ambiguous: the hub refuses to guess, and the design of the second
-//     tenant is to use an app of its own (ADR 11 decision 5, ADR 18 decision 2).
+//     tenant is to use an app of its own (ADR 11 decision 5, ADR 19 decision 2).
 func SubscriptionFor(t tenancy.ID, teamID string, signingSecret []byte) (provider.Subscription, error) {
 	if _, err := tenancy.Parse(t.String()); err != nil {
 		return provider.Subscription{}, fmt.Errorf("%w: tenant: %w", ErrBadRegistration, err)

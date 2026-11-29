@@ -105,7 +105,7 @@ type Object struct {
 // of another width cannot be minted. Re-spelling it as a decimal (dropping the dot) would let the
 // pipeline prove it too; it was not done because the version a sink sees would then no longer be
 // the ts that names the message in Slack, which is the one thing an operator holding a record
-// would look it up by (ADR 18, decision 4).
+// would look it up by (ADR 19, decision 4).
 func (p *Provider) VersionOrder() provider.VersionOrder { return provider.VersionOrderLexical }
 
 // Hydrate fetches what the event does not carry: the author's user object, for the name to show,

@@ -85,7 +85,7 @@ func normalizeSlack(t *testing.T, p *pipeline.Pipeline, body []byte) (pipeline.N
 	})
 }
 
-// TestSlacksLinksAreMaskedOnceUnwrapped is the claim ADR 18 decision 7 makes, proved through the
+// TestSlacksLinksAreMaskedOnceUnwrapped is the claim ADR 19 decision 7 makes, proved through the
 // masker rather than at the normalizer's output: an address or a number that Slack's mrkdwn hid
 // in a link target or an escape reaches the sink as a placeholder, and a telephone link with no
 // label never reaches it at all (TestATelLinkWithNoLabelIsNeverInTheClear has every context).
@@ -129,7 +129,7 @@ func TestSlacksLinksAreMaskedOnceUnwrapped(t *testing.T) {
 	}
 }
 
-// TestATelLinkWithNoLabelIsNeverInTheClear is ADR 18 decision 7's rule for a telephone link with
+// TestATelLinkWithNoLabelIsNeverInTheClear is ADR 19 decision 7's rule for a telephone link with
 // no label, proved with the real unwrapper (through Normalize) and the real masker (Find, then
 // Apply) rather than by reading the unwrapper's output.
 //

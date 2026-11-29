@@ -208,7 +208,7 @@ func TestWorkspacesAndTenantsResolveToThemselves(t *testing.T) {
 	}
 }
 
-// One Slack app per deployment (ADR 18, decision 2, the maintainer's of 2026-11-29) means one
+// One Slack app per deployment (ADR 19, decision 2, the maintainer's of 2026-11-29) means one
 // signing secret, so two tenants who connect one workspace both verify every delivery from it, and
 // the hub parks it as ambiguous rather than choosing (ADR 11). B19's registrar is what refuses the
 // second registration; until it does, this is the answer, and it stores nothing under either

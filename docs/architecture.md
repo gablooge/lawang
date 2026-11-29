@@ -42,28 +42,38 @@ One binary, two roles, one database.
 | **serve** | `lawang serve` | Operator API under `/v1` and the webhook edge under `/ingress/{provider}` | Horizontal and stateless: verification and accept need only Postgres |
 | **worker** | `lawang worker` | Drains the outbox, renews subscriptions, reconciles, syncs access, sweeps retention | Horizontal: rows are claimed with `FOR UPDATE SKIP LOCKED`; cluster-wide sweeps elect a single runner with an advisory lock |
 
-Other subcommands: `migrate`, `operator issue|revoke <tenant>`, `connect <provider>`,
+Other subcommands: `migrate`, `operator issue|revoke <tenant>`, `connect <provider>`, `sink`,
 `reconcile <tenant> <provider>`, `version`.
 
-**`lawang worker` is not wired up yet** (as of B10). The drain is a package, `internal/worker`,
-used by its tests and by B12, and the command exits with "not built yet": a drain needs a sink
-per tenant, and nothing configures one yet: B14's operator API connects a tenant's providers and
-does not configure its sink.
-This table describes the role the command will have, and everything else in this document
-describes the drain as it is built.
+**`lawang worker` runs the drain** (since B27) and nothing else yet: the renewal, reconciliation,
+access-sync and retention sweeps are later items. It builds the same provider registry as `serve`
+and the same `local` vault under the same key, and each tenant's sink is the one its operator
+configured through `/v1/sink` ([ADR 18](adr/0018-tenant-sink.md)): an `http` sink, whose endpoint
+and bearer token are one vault entry under the reserved key `sink`, read on every delivery, so
+a change reaches the next delivery without a restart. A tenant with no sink has its rows halted
+(section 11), never dead-lettered. This table describes the role the command will have, and
+everything else in this document describes the drain as it is built.
 
 **The image and the local stack** (B27). The `Dockerfile` builds the binary with
 `CGO_ENABLED=0` and the Makefile's flags and version, and copies it alone onto distroless
 `static`, as the non-root user 65532: no shell, no libc, nothing to run but `lawang`.
 `compose.yaml` runs Postgres (bootstrapped by its init hook from `migrations/bootstrap`, so the
-service itself never connects as a superuser), `migrate` once, `serve`, and a fake ClickUp API
-built from the ClickUp fixtures, with every secret generated into an ignored `.env` and none
+service itself never connects as a superuser), `migrate` once, `serve`, the worker, and two test
+doubles from `internal/stackfakes`, built into an image of their own that is never the Lawang
+one: a fake ClickUp (clickuptest's registration endpoints, the acceptance suite's two hydration
+endpoints answered from the ClickUp fixtures, and every call counted per account) and the strict
+stub sink behind the `http` sink's wire protocol. Each has the double on port 8080, as strict as
+the system it stands for, and a control port on 9090 where a test sets it up and reads it back;
+no port of either is published. Every secret is generated into an ignored `.env` and none is
 written in the file. It runs with `LAWANG_ENV=production`, and every Lawang service shares one
 `LAWANG_VAULT_KEY`, because the local vault is a table and a key, and a credential sealed by one
-process must open in another. Since B14, `serve` in the stack mounts `/v1` and registers ClickUp,
-against `api.clickup.com` until the stack sets `LAWANG_CLICKUP_API_URL` to the fake (with
-`LAWANG_INSECURE_PROVIDER_APIS=true`, since the fake has no certificate). The worker and the stub
-sink join the stack once a tenant can be given a sink, which is B27's second half.
+process must open in another. `serve` and the worker reach ClickUp at the fake through
+`LAWANG_CLICKUP_API_URL`, over plain http with `LAWANG_INSECURE_PROVIDER_APIS=true`, and a
+tenant's sink is the stub sink over plain http with `LAWANG_INSECURE_SINKS=true`; both warn at
+start while either is set. `make compose-acceptance` runs the M1 acceptance suite
+(`internal/acceptance`, build tag `compose`) in a Go container on the stack's network, against a
+throwaway copy of the stack, after setting a tenant up with `lawang operator issue`, `lawang sink`
+and `lawang connect clickup` inside it.
 
 There is **no message broker**. The only queue is the `outbox` table. Retries and the dead-letter
 queue are row states, not topics, so replaying a dead letter is an `UPDATE`, not a re-publish.
@@ -312,7 +322,7 @@ and it costs parallelism: one subscription's deliveries drain one at a time (ADR
    the retry ladder instead. A degraded record carries the hydrated record's id and version without
    what only hydration adds (an author's name), and the ledger skips an id it already holds, so
    degrading a merely busy API would lose that for the version for good
-   ([ADR 18](adr/0018-slack-provider.md) decision 9).
+   ([ADR 19](adr/0019-slack-provider.md) decision 9).
 5. Normalize, drop automation noise, compute the record id, check the record against the claimed
    row's tenant (`record.SealedFor`), skip ids already in the ledger, link the supersede chain
    forward only, mask PII.
@@ -508,6 +518,14 @@ which refuses it ([ADR 17](adr/0017-operator-api.md)). The endpoints, bodies, er
 in [`docs/api/openapi.yaml`](api/openapi.yaml), with a reference and `curl` examples in
 [`docs/api/README.md`](api/README.md); a test in `internal/operator` fails when the routes the API
 mounts and the spec disagree.
+
+**The sink credential** is the bearer token an operator stores with the tenant's sink endpoint
+through `PUT /v1/sink`, so it is set by the tenant's own operator credential and by nothing a
+delivery says. It is sealed in the vault with the endpoint, under the reserved key `sink`, which the
+provider registry refuses as a provider key, and a tenant's sink sends that tenant's token and no
+other: asked for another tenant's, it refuses, and the delivery is retried rather than sent. The
+endpoint must be `https` unless `LAWANG_INSECURE_SINKS=true`, checked when it is stored and again
+when the worker builds the sink ([ADR 18](adr/0018-tenant-sink.md)).
 
 **Nothing a sender writes may reach a signature base string.** Some schemes sign more than the
 body: HubSpot v3 signs the request method, the full public request URI, the body and a timestamp
@@ -1060,7 +1078,7 @@ with each tenant's token from the vault, calling the API at `LAWANG_CLICKUP_API_
 unless `LAWANG_INSECURE_PROVIDER_APIS` is true) and registering its webhooks at
 `LAWANG_PUBLIC_BASE_URL` followed by `/ingress/clickup`.
 
-The second is `internal/provider/slack` (B15, [ADR 18](adr/0018-slack-provider.md)): `Provider`,
+The second is `internal/provider/slack` (B15, [ADR 19](adr/0019-slack-provider.md)): `Provider`,
 `WebhookSource` and, unlike ClickUp, `Degrader`, because a message event carries the channel and
 the channel is all a Slack scope is made of. `Handshake` answers the Events API's
 `url_verification` challenge with the challenge echoed in JSON, checked against the app's signing
@@ -1124,8 +1142,9 @@ an item of its own.
 
 `lawang serve` builds the `local` vault (B14). There is no backend selector: `nango` and
 `azureapp` are built and not wired into the binary, pending the maintainer's decision on whether
-they ship. The per-tenant sink configuration the drain needs is not part of the operator API yet;
-it arrives with the wiring of `lawang worker`.
+they ship. A tenant's sink is part of the operator API since B27: `PUT /v1/sink` stores an
+`http` sink's endpoint and bearer token in the vault, `GET` answers its kind and origin only, and
+`DELETE` removes it ([ADR 18](adr/0018-tenant-sink.md)).
 
 Built-in implementations planned for v0.1:
 
@@ -1263,7 +1282,7 @@ reader folds it by `id`, taking the last line for an id.
 ## 8. Package layout
 
 ```text
-cmd/lawang/         main: serve | worker | migrate | operator | connect | reconcile | version
+cmd/lawang/         main: serve | worker | migrate | operator | connect | sink | reconcile | version
 internal/
   appversion/         the release version set by the linker, or the VCS revision of a dev build
   config/             environment config, fail-closed defaults
@@ -1273,8 +1292,9 @@ internal/
   store/              pgx pool, preflight, transaction helpers, migrate
   testdb/             a real Postgres for integration tests, as the application role
   acceptance/         the milestone acceptance suites: the whole pipeline in one process, over a
-                      real Postgres and a real socket. Test files and a package comment, no code,
-                      and the live halves are behind the `live` build tag
+                      real Postgres and a real socket. Test files and a package comment, no code;
+                      the live halves are behind the `live` build tag, and the M1 suite against
+                      the compose stack behind the `compose` one
   outbox/             accept insert, FIFO-head claim, retry ladder, the records of a delivery,
                       dead letters per row and per record, halt and replay
   ingress/            the /ingress/{provider} HTTP edge: raw body, size cap, handshake
@@ -1286,12 +1306,15 @@ internal/
   operator/           the /v1 operator API: operator credentials, providers, the connection lifecycle
   vault/              Vault interface and implementations
   sink/               Sink interface and implementations
+  tenantsink/         a tenant's sink configuration in the vault, and the worker's Sinks over it
+  stackfakes/         the compose stack's fake ClickUp and stub sink (a command, never shipped)
   provider/           Provider interfaces and the registry
     fake/             a strict test double of a webhook provider, imported by tests only
     ratelimit/        the token bucket every provider's API client paces itself with
     clickup/  slack/  teams/  outlook/  hubspot/
 migrations/           SQL, embedded into the binary; bootstrap/ is the one-time admin script
-deploy/compose/       the compose stack's Postgres init hook, fake ClickUp API, env generator
+deploy/compose/       the compose stack's Postgres init hook, the fakes' Dockerfile, env generator,
+                      the smoke check and the acceptance run
                       and smoke check (Dockerfile and compose.yaml are at the root)
 docs/
 ```

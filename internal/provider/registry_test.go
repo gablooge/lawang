@@ -67,6 +67,24 @@ func TestNewRegistryRefusesTheListItCannotServe(t *testing.T) {
 	}
 }
 
+// TestTheSinkKeyIsNoProvider. A tenant's sink configuration is a vault entry under SinkKey, and the
+// vault keys its entries by provider key, so a provider of that name would be handed the sink's
+// endpoint and token as its credential, and deleting its connection would revoke the sink.
+func TestTheSinkKeyIsNoProvider(t *testing.T) {
+	t.Parallel()
+	if !record.ValidProviderKey(provider.SinkKey) {
+		t.Fatalf("SinkKey %q is not a provider key, so the vault would refuse to store under it", provider.SinkKey)
+	}
+	_, err := provider.NewRegistry(fake.New(provider.SinkKey))
+	if !errors.Is(err, provider.ErrReservedKey) {
+		t.Fatalf("registering %q: want ErrReservedKey, got %v", provider.SinkKey, err)
+	}
+	// The control: a key one letter away registers.
+	if _, err := provider.NewRegistry(fake.New("sinks")); err != nil {
+		t.Fatalf("registering \"sinks\": %v", err)
+	}
+}
+
 // shifty returns a different key, and a different version order, every time it is asked. Nothing
 // legitimate does that; the point is that the registry asks once and keeps its own copy of each,
 // so nothing downstream can be steered by a provider that answers differently later.

@@ -314,7 +314,7 @@ func TestHydrateRefusesAPayloadThatIsNotTheChangesOwn(t *testing.T) {
 }
 
 // What the API answers with, other than the answer. A 429 is ClickUp's own rate limit, and it
-// alone carries provider.ErrRateLimited, the sentinel the pipeline reads (ADR 18 decision 9).
+// alone carries provider.ErrRateLimited, the sentinel the pipeline reads (ADR 19 decision 9).
 func TestHydrateOnAnAPIThatRefuses(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

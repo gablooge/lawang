@@ -44,7 +44,7 @@ func (s *syncBuffer) String() string {
 }
 
 // A deletion is ignored and counted, not stored and not dead-lettered (the maintainer's decision
-// of 2026-11-29, ADR 18 decision 6): it is answered 2xx, nothing reaches the outbox under any
+// of 2026-11-29, ADR 19 decision 6): it is answered 2xx, nothing reaches the outbox under any
 // tenant or under the parked sentinel, and the one log line it leaves names the event and carries
 // nothing of the message. That holds whatever the hub found out about the owner, because a
 // delivery with no owner or an ambiguous one is parked WITH its body.

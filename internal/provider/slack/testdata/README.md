@@ -19,10 +19,10 @@ change, and what to look at first:
 
 - **whether a `message_changed` event ever carries `channel_type`.** The documentation's example
   has none, so an edit's audience comes from `conversations.info` and an edit cannot be degraded
-  (ADR 18 decisions 3 and 8). If it does carry one, edits degrade too and the extra call goes;
+  (ADR 19 decisions 3 and 8). If it does carry one, edits degrade too and the extra call goes;
 - whether every `ts`, `thread_ts`, `edited.ts` and `event_ts` is ten digits, a dot and six digits.
   One that is not is a dead letter, by design, because the lexical version order rests on the
-  width (ADR 18 decision 4);
+  width (ADR 19 decision 4);
 - whether every id Slack sends (team, channel, user, bot) is uppercase letters and digits, which is
   the grammar `validID` holds them to; one that is not is a dead letter;
 - whether a message in a channel shared with another organization, or on an Enterprise Grid

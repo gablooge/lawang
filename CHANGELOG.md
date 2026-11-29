@@ -11,6 +11,12 @@ merged is the log in [docs/backlog.md](docs/backlog.md).
 
 ### Added
 
+- `lawang worker` drains the outbox (B27). A tenant's sink is configured through `/v1/sink`
+  (`PUT`, `GET`, `DELETE`) or `lawang sink`: an http sink's endpoint and bearer token, sealed in
+  the vault. `LAWANG_INSECURE_SINKS` allows a plain http endpoint, for a test stack only.
+- The compose stack carries the worker, a fake ClickUp and the strict stub sink, and
+  `make compose-acceptance` runs the M1 acceptance suite against it with only Docker installed.
+
 - The `/v1` operator API (B14): operator credentials (`lawang operator issue|revoke <tenant>`),
   the providers and their capabilities, and a connection's lifecycle, created, completed and
   deleted. `lawang connect <provider>` drives it from the environment. ClickUp is registered in

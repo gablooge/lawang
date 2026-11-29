@@ -57,7 +57,7 @@ var content = map[string]bool{
 // and Parse turns them into no change.
 //
 // message_deleted is not here, because it is never stored at all: Ignored drops it at the hub,
-// before the outbox, since its body carries the deleted text (ADR 18, decision 6). Nor is any
+// before the outbox, since its body carries the deleted text (ADR 19, decision 6). Nor is any
 // subtype nobody has looked at: the set of what is ignored is closed, and everything outside it
 // and outside content is a dead letter.
 var ignored = map[string]bool{
@@ -286,7 +286,7 @@ type deletion struct {
 // with no way to opt out, and its previous_message is the text that was deleted: keeping that
 // body would keep, in the outbox, exactly what its author removed. v0.1 produces no tombstone
 // (ADR 4, decision 5), so there is nothing to deliver either, and the maintainer decided on
-// 2026-11-29 that a deletion is ignored and counted rather than dead-lettered (ADR 18, decision
+// 2026-11-29 that a deletion is ignored and counted rather than dead-lettered (ADR 19, decision
 // 6). The hub answers it 2xx, writes it nowhere, and logs one line that names the event and
 // nothing of the body.
 //

@@ -1,7 +1,7 @@
 // Package slack is the Slack provider: the Events API's URL challenge, its v0 signature with the
 // replay window, the parse of a message event, the direct API client that hydrates one, and the
 // normalizer that turns it into a record (docs/architecture.md, section 7, and
-// docs/adr/0018-slack-provider.md).
+// docs/adr/0019-slack-provider.md).
 //
 // What it implements, and what it deliberately does not:
 //

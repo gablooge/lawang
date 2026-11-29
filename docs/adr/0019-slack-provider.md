@@ -1,4 +1,4 @@
-# 18. The Slack provider: a receive time on the request, a scope that is the conversation, and a version that is the ts
+# 19. The Slack provider: a receive time on the request, a scope that is the conversation, and a version that is the ts
 
 Status: accepted, 2026-11-29 (backlog item B15). Amended the same day after the first review of
 pull request #83, with four decisions the maintainer made: one Slack app per deployment (decisions 2 and 5),

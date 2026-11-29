@@ -23,7 +23,7 @@ func (clickupToken) Token(_ context.Context, t tenancy.ID) (string, error) {
 	return "pk_placeholder", nil
 }
 
-// TestAClickUpRateLimitIsRetriedLikeAnyOtherFailure is ADR 18 decision 9 for ClickUp, through the
+// TestAClickUpRateLimitIsRetriedLikeAnyOtherFailure is ADR 19 decision 9 for ClickUp, through the
 // real pipeline: ClickUp's own 429 carries provider.ErrRateLimited, as Slack's does, and what the
 // pipeline does with it is what it did before the 429 carried it. ClickUp is not a Degrader, so a
 // 429 and an outage are both a retryable failure, neither is a dead letter, and only the 429 says

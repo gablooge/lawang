@@ -32,16 +32,15 @@ clean, permission-stamped record delivered exactly once to your memory, search, 
 > `X-Signature`, parses a delivery, hydrates a task (and a comment's parent task) through a rate
 > limiter that refuses rather than waits, and normalizes a comment into the comment and its
 > parent, against payloads built from ClickUp's published documentation until B12 records real
-> ones. `lawang serve` registers it, so a signed delivery for a connected workspace is stored,
-> but `lawang worker` is not wired up yet: the drain is a package, and the command needs a
-> per-tenant sink configuration that nothing provides yet, so a stored delivery waits in the
-> outbox. **Slack** is the second provider package: it answers the Events API's URL challenge,
+> ones. `lawang serve` registers it, so a signed delivery for a connected workspace is stored, and
+> `lawang worker` drains it into the sink the tenant's operator configured through `/v1`.
+> **Slack** is the second provider package: it answers the Events API's URL challenge,
 > verifies the v0 signature inside Slack's five-minute replay window by the edge's own clock, and
 > turns a message into a record whose scope is its conversation, a direct message's included,
 > with Slack's link markup unwrapped before masking reads the text. Its fixtures come from Slack's
 > documentation too, and `serve` does not register it yet: connecting a Slack workspace through
 > `/v1` needs its registrar, which is B19. **All of it is
-> demonstrated together even so**: [`internal/acceptance`](internal/acceptance) composes the edge,
+> demonstrated together**: [`internal/acceptance`](internal/acceptance) composes the edge,
 > the hub, the ClickUp provider, the pipeline, the drain and the strict sink over a real Postgres
 > and a real socket, with a fake ClickUp API behind the provider, and every line of M1's acceptance
 > criteria has a test there that runs in CI. The one half that cannot run in CI is the live one,
@@ -58,14 +57,14 @@ clean, permission-stamped record delivered exactly once to your memory, search, 
 > connection to a provider is created, completed with a credential (sealed into the vault, and
 > ClickUp's webhooks registered, updated in place on a second completion) and deleted (every
 > webhook deregistered at the provider first). `lawang connect clickup` does the first two from
-> the environment, never from an argument. The API is specified in
+> the environment, never from an argument, and `lawang sink` sets the tenant's sink (an endpoint
+> and a bearer token, sealed into the vault like a provider credential). The API is specified in
 > [docs/api/openapi.yaml](docs/api/openapi.yaml), with a `curl` walkthrough in
 > [docs/api/README.md](docs/api/README.md). **A compose stack runs it locally with nothing but
 > Docker**: `make compose-up` generates the passwords and the vault key, builds the static image,
-> and starts Postgres (bootstrapped as the non-superuser role), the migrations, `serve` (with `/v1`
-> mounted and ClickUp registered) and a fake ClickUp API. Pointing `serve` at that fake, the
-> worker, and the M1 acceptance test against the stack are still to come: the drain needs a sink
-> per tenant, which nothing configures yet. The design
+> and starts Postgres (bootstrapped as the non-superuser role), the migrations, `serve`, the
+> worker, a fake ClickUp and the strict stub sink, and `make compose-acceptance` runs the M1
+> acceptance suite against a throwaway copy of it. The design
 > is written down in [docs/architecture.md](docs/architecture.md), the build order in
 > [docs/roadmap.md](docs/roadmap.md),
 > and day-to-day progress in [docs/backlog.md](docs/backlog.md). The first release, v0.1.0, is the

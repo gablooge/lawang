@@ -1,9 +1,10 @@
 # The `/v1` operator API
 
 `lawang serve` answers the operator API under `/v1`, next to the webhook edge. Through it an
-operator sees what the deployment serves and connects a tenant to a provider: creates the
-connection, completes it with the provider credential (Lawang then registers the provider's
-webhooks), reads it and deletes it.
+operator sees what the deployment serves, connects a tenant to a provider (creates the
+connection, completes it with the provider credential, so that Lawang registers the provider's
+webhooks, reads it and deletes it), and sets where the worker delivers the tenant's records: its
+sink.
 
 - **The spec** is [`openapi.yaml`](openapi.yaml), OpenAPI 3.1: every endpoint, body, error and
   status code. A test in `internal/operator` fails when a route is mounted without a spec entry or
@@ -12,9 +13,11 @@ webhooks), reads it and deletes it.
 - **This walkthrough is tested too**: `internal/operator` runs every `curl` step below against the
   API, with ClickUp served by a fake, and compares each answer with the one shown here (only the
   timestamps, the ids and ClickUp's webhook ids differ from run to run).
-- **The design** is [ADR 17](../adr/0017-operator-api.md).
+- **The design** is [ADR 17](../adr/0017-operator-api.md), and for the sink
+  [ADR 18](../adr/0018-tenant-sink.md).
 - **`lawang connect <provider>`** does the create and the complete below in one command, reading
-  every secret from the environment. Use it unless you are writing a client of your own.
+  every secret from the environment, and **`lawang sink`** sets the sink the same way. Use them
+  unless you are writing a client of your own.
 
 Lawang is pre-alpha: this API may still change before v0.1.0.
 
@@ -205,6 +208,71 @@ curl -sS -H @"$LAWANG_AUTH" "$LAWANG_API_URL/v1/connections/clickup"
 {"error":"api: no connection to this provider"}
 ```
 
+## Set the tenant's sink
+
+The worker posts the tenant's records to one endpoint, with a bearer token that tells the receiver
+whose they are (the `http` sink's wire protocol, in [the architecture](../architecture.md)). Both
+are sealed into the vault, and the token is piped in on standard input like a provider credential.
+The endpoint must be `https`; plain `http` needs `LAWANG_INSECURE_SINKS=true` on `serve` and the
+worker, which the compose stack sets for its stub sink. The worker reads the sink on its next
+delivery, and rows that waited for one are delivered.
+
+```sh
+printf '{"endpoint":"https://receiver.example.com/records","token":"%s"}' "$LAWANG_SINK_TOKEN" |
+  curl -sS -H @"$LAWANG_AUTH" -H 'Content-Type: application/json' -X PUT \
+    --data-binary @- "$LAWANG_API_URL/v1/sink"
+```
+
+<!-- response: PUT /v1/sink 200 -->
+```json
+{"kind":"http","origin":"https://receiver.example.com"}
+```
+
+Putting it again replaces it. A plain `http` endpoint without the switch is refused, naming it:
+
+```sh
+printf '{"endpoint":"http://receiver.example.com/records","token":"%s"}' "$LAWANG_SINK_TOKEN" |
+  curl -sS -H @"$LAWANG_AUTH" -H 'Content-Type: application/json' -X PUT \
+    --data-binary @- "$LAWANG_API_URL/v1/sink"
+```
+
+<!-- response: PUT /v1/sink 400 -->
+```json
+{"error":"tenantsink: invalid sink configuration: endpoint must be https: it receives every record of the tenant and its token, and plain http is allowed only with LAWANG_INSECURE_SINKS=true"}
+```
+
+Reading it shows the kind and the endpoint's origin, never its path, its query or the token:
+
+```sh
+curl -sS -H @"$LAWANG_AUTH" "$LAWANG_API_URL/v1/sink"
+```
+
+<!-- response: GET /v1/sink 200 -->
+```json
+{"kind":"http","origin":"https://receiver.example.com"}
+```
+
+Removing it halts the tenant's deliveries, and dead-letters nothing: setting a sink again delivers
+what waited.
+
+```sh
+curl -sS -H @"$LAWANG_AUTH" -X DELETE "$LAWANG_API_URL/v1/sink"
+```
+
+<!-- response: DELETE /v1/sink 200 -->
+```json
+{"deleted":"sink"}
+```
+
+```sh
+curl -sS -H @"$LAWANG_AUTH" "$LAWANG_API_URL/v1/sink"
+```
+
+<!-- response: GET /v1/sink 404 -->
+```json
+{"error":"api: no sink is configured for this tenant"}
+```
+
 ## Errors
 
 Every error is `{"error": "..."}`. What each status asks of you:
@@ -213,8 +281,8 @@ Every error is `{"error": "..."}`. What each status asks of you:
 |---|---|---|
 | 400 | The body, or the credential, is wrong: not exactly one JSON object with the fields the endpoint takes, an empty field, whitespace at either end of a value, or a token the provider refused | Fix the request; the message names the field, never the value |
 | 401 | No operator credential, or one that is malformed, revoked or unknown | Issue a credential and send it in one `Authorization: Bearer` header |
-| 404 | A provider this deployment does not serve, a connection the tenant does not have, or a path that is no endpoint (`/v1` itself and any method a path does not take included) | Check the provider key and the path |
-| 409 | What the provider issued does not fit what the tenant already has | Look at the tenant's subscriptions; repeating does not help |
+| 404 | A provider this deployment does not serve, a connection or a sink the tenant does not have, or a path that is no endpoint (`/v1` itself and any method a path does not take included) | Check the provider key and the path |
+| 409 | What the provider issued does not fit what the tenant already has, or what is stored as the tenant's sink is not a sink's configuration | Look at the tenant's subscriptions, or put the sink again; repeating does not help |
 | 500 | Something unexpected; the cause is in `serve`'s log | Read the log |
 | 502 | The provider's API did not complete the call; the cause is in `serve`'s log | Repeat later |
 | 503 | The deployment cannot register webhooks (`LAWANG_PUBLIC_BASE_URL` unset), the request ran out of time (25 seconds by default), or the vault did not answer | Fix the configuration, or repeat |

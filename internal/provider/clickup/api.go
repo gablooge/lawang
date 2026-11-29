@@ -221,7 +221,7 @@ func (a *api) do(ctx context.Context, p pacing, token, method, path string, quer
 	case http.StatusTooManyRequests:
 		// ClickUp's own limit, per token. It is still ErrAPI, so the registrar reads it as the
 		// failed call it is, and it also carries provider.ErrRateLimited, the one way the
-		// pipeline tells a rate limit apart (ADR 18 decision 9). ClickUp is not a Degrader, so
+		// pipeline tells a rate limit apart (ADR 19 decision 9). ClickUp is not a Degrader, so
 		// the delivery walks the retry ladder either way; what changes is that it says why.
 		return fmt.Errorf("%w: status %d: %w", ErrAPI, resp.StatusCode, provider.ErrRateLimited)
 	default:

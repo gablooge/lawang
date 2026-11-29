@@ -1,6 +1,7 @@
 // Package operator is the /v1 operator API (docs/architecture.md section 4, and
-// docs/adr/0017-operator-api.md): the providers this deployment serves and what each can do, and
-// the lifecycle of a tenant's connection to one of them, created, completed and deleted.
+// docs/adr/0017-operator-api.md): the providers this deployment serves and what each can do, the
+// lifecycle of a tenant's connection to one of them, created, completed and deleted, and the
+// tenant's sink (docs/adr/0018-tenant-sink.md), stored, read and deleted.
 //
 // # Who is asking
 //
@@ -12,7 +13,8 @@
 // # What never leaves
 //
 // A provider credential goes in, through the body of a completion, and never comes out: it is
-// sealed into the vault and no response carries it. A webhook's signing secret is issued by the
+// sealed into the vault and no response carries it. A sink's endpoint and token are the same: the
+// vault holds them, and the API answers with the endpoint's origin and nothing else of either. A webhook's signing secret is issued by the
 // provider to Lawang, and no response carries that either; the types this package answers with
 // have no field that could hold one. Neither is ever logged: the handlers log errors, and every
 // error this program writes names a field and never a value.
@@ -40,6 +42,7 @@ import (
 	"github.com/gablooge/lawang/internal/provider"
 	"github.com/gablooge/lawang/internal/store"
 	"github.com/gablooge/lawang/internal/tenancy"
+	"github.com/gablooge/lawang/internal/tenantsink"
 	"github.com/gablooge/lawang/internal/vault"
 )
 
@@ -60,6 +63,9 @@ type Options struct {
 	Logger   *slog.Logger
 	// Timeout bounds one request; zero means DefaultTimeout.
 	Timeout time.Duration
+	// InsecureSinks is LAWANG_INSECURE_SINKS: whether PUT /v1/sink may store a plain http
+	// endpoint.
+	InsecureSinks bool
 }
 
 // API is the /v1 operator API. It is safe for concurrent use.
@@ -67,8 +73,11 @@ type API struct {
 	db      *store.DB
 	reg     *provider.Registry
 	conns   *connections
+	vault   vault.Vault
 	log     *slog.Logger
 	timeout time.Duration
+
+	insecureSinks bool
 }
 
 // New returns the API, or says what is missing.
@@ -84,6 +93,9 @@ func New(opts Options) (*API, error) {
 		reg:     opts.Registry,
 		log:     opts.Logger,
 		timeout: opts.Timeout,
+		vault:   opts.Vault,
+
+		insecureSinks: opts.InsecureSinks,
 		conns: &connections{
 			db: opts.DB, reg: opts.Registry, vault: opts.Vault, subs: hub.NewSubscriptions(opts.DB),
 		},
@@ -108,6 +120,9 @@ func (a *API) Routes() []ingress.Route {
 		{Method: http.MethodGet, Path: "/v1/connections/{provider}", Handler: a.authed(a.getConnection)},
 		{Method: http.MethodPost, Path: "/v1/connections/{provider}/complete", Handler: a.authed(a.completeConnection)},
 		{Method: http.MethodDelete, Path: "/v1/connections/{provider}", Handler: a.authed(a.deleteConnection)},
+		{Method: http.MethodGet, Path: "/v1/sink", Handler: a.authed(a.getSink)},
+		{Method: http.MethodPut, Path: "/v1/sink", Handler: a.authed(a.putSink)},
+		{Method: http.MethodDelete, Path: "/v1/sink", Handler: a.authed(a.deleteSink)},
 		// The rest of /v1, and /v1 itself, which ingress would otherwise answer with the webhook
 		// edge's 404 (issue #14, from the review of #47).
 		{Path: "/v1/", Handler: a.authed(a.notFound)},
@@ -163,13 +178,17 @@ func (a *API) fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrUnauthenticated):
 		w.Header().Set("WWW-Authenticate", `Bearer realm="lawang"`)
 		status, msg = http.StatusUnauthorized, err.Error()
-	case errors.Is(err, errNoEndpoint), errors.Is(err, ErrNoSuchProvider), errors.Is(err, ErrNoSuchConnection):
+	case errors.Is(err, errNoEndpoint), errors.Is(err, ErrNoSuchProvider), errors.Is(err, ErrNoSuchConnection),
+		errors.Is(err, ErrNoSink):
 		status, msg = http.StatusNotFound, err.Error()
-	case errors.Is(err, errBadRequest), errors.Is(err, vault.ErrInvalidCredential), errors.Is(err, provider.ErrBadCredential):
+	case errors.Is(err, errBadRequest), errors.Is(err, vault.ErrInvalidCredential), errors.Is(err, provider.ErrBadCredential),
+		errors.Is(err, tenantsink.ErrInvalid):
 		status, msg = http.StatusBadRequest, err.Error()
-	case errors.Is(err, hub.ErrInvalidSubscription), errors.Is(err, hub.ErrSubscriptionConflict):
-		// What the provider issued cannot be stored next to what this tenant already has. It is
-		// not a retry and not an outage; it is a registration somebody has to look at.
+	case errors.Is(err, hub.ErrInvalidSubscription), errors.Is(err, hub.ErrSubscriptionConflict),
+		errors.Is(err, ErrStoredSinkInvalid):
+		// Stored state somebody has to look at: what the provider issued cannot be stored next to
+		// what this tenant already has, or what is stored as the tenant's sink is not a sink's
+		// configuration. Not a retry and not an outage, and not the request's fault.
 		status, msg = http.StatusConflict, err.Error()
 	case errors.Is(err, provider.ErrNotConfigured):
 		status, msg = http.StatusServiceUnavailable, err.Error()
