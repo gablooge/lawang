@@ -50,7 +50,8 @@ var ErrMaskedTooLong = errors.New("pipeline: masking made the field longer than 
 // internationalPhoneRe is unbounded too, on purpose (it takes the whole run, see there), but
 // validPhone refuses any match of it that long, since a match holds a digit for every three
 // bytes at worst and so far more than fifteen of them. What appendInternationalPhones may take
-// from such a run instead is its leading part of at most fifteen digits, which is short.
+// from such a run instead is a leading part of at most fifteen digits, which is short, and the
+// national matches after it, which nationalPhoneRe bounds.
 const maxSecretBytes = 512
 
 // An email address, conservatively. The local part is the characters that are common in real
@@ -86,10 +87,11 @@ var emailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9
 // decide what that run is, and so what a plus in ordinary text costs, are ADR 12 section 5's and
 // are written there: the whole run is judged, a separator run is at most two characters, a group
 // is two digits or more except right after a country code of one to three digits, no country code
-// begins with zero, a run of more than fifteen digits is judged by its longest valid leading part
-// (appendInternationalPhones), and a national number inside a refused run is judged on its own
-// terms. The two alternatives agree wherever both match, and the first, when it matches at all,
-// matches at least as far, which is why it comes first.
+// begins with zero, a run of more than fifteen digits is cut only before a second number that the
+// national rule accepts and is otherwise refused whole (appendInternationalPhones), and a national
+// number inside a refused run is judged on its own terms. The two alternatives agree wherever
+// both match, and the first, when it matches at all, matches at least as far, which is why it
+// comes first.
 //
 // The two are separate patterns, scanned one after the other, and not two arms of one. A scan
 // does not look inside a match it has already made, and a run this pattern takes whole can be
@@ -190,15 +192,15 @@ func appendMatchesIn(dst []span, text string, from, to int, re *regexp.Regexp, k
 }
 
 // appendInternationalPhones adds the international numbers in text. A run that stands on its own
-// and holds 8 to 15 digits is one number, whole. A run that stands on its own and holds more is
-// most often a number followed by another number or by a group of digits that is not one
-// ("+62 812-3456-7890 0812-3456-7890", "+62 812 3456 7890 12345"), and refusing it whole would let
-// both reach the sink. So its longest leading part that would be masked on its own is masked (it
-// ends after a group, the boundary rule accepts it there, and it holds 8 to 15 digits), and the
-// rest of the run is left to the national pattern, as text that has no plus in front of it. The
-// part masked is exactly what the plus rule masks if the text stopped there, so this takes nothing
-// that rule would not; ADR 12 section 5 names what it costs. A run refused for anything else (too
-// few digits, glued to a word) is not cut, and the national scan in findSecrets still reads it.
+// and holds 8 to 15 digits is one number, whole. A run that holds more is not one number, and
+// nothing in it says where a number would end, so it is refused whole: ADR 12 section 5 refuses to
+// guess, and a miss is recoverable where an over-reach is not ("+4111 1111 1111 1111",
+// "+62 812 3456 7890 12345"). The one exception is a run that is a number followed by a second
+// number the national rule accepts on its own terms ("+62 812-3456-7890 0812-3456-7890",
+// "+1 555 010 1234 (555) 010-1234"). The second number is the evidence, so such a run is cut
+// before it (phoneCut), and the rest of the run is read by the national pattern as text with no
+// plus in front. A run refused for anything else (too few digits, glued to a word) is not cut,
+// and the national scan in findSecrets still reads it.
 func appendInternationalPhones(dst []span, text string) []span {
 	for _, m := range internationalPhoneRe.FindAllStringIndex(text, -1) {
 		start, end := m[0], m[1]
@@ -210,35 +212,72 @@ func appendInternationalPhones(dst []span, text string) []span {
 			dst = append(dst, span{start: start, end: end, secret: foundSecret{Kind: kindPhone, Value: v}})
 			continue
 		}
-		cut := longestPhonePrefix(text, start, end)
+		cut := phoneCut(text, start, end)
 		if cut < 0 {
 			continue
 		}
 		dst = append(dst, span{start: start, end: cut, secret: foundSecret{Kind: kindPhone, Value: text[start:cut]}})
+		// The rest is judged by the whole national rule, validPhone and the boundary included. The
+		// number that justified the cut passes it; anything after that number in the run passes
+		// only if it is a national number too, so an address, a release or a total after it stays
+		// as written ("+44 20 7946 0958 0812-3456-7890  192.168.100.200").
 		dst = appendMatchesIn(dst, text, cut, end, nationalPhoneRe, kindPhone, validPhone, true)
 	}
 	return dst
 }
 
-// longestPhonePrefix returns the end of the longest leading part of the international run at
-// [start,end) that holds more than fifteen digits, ends after a group, stands on its own there and
-// holds 8 to 15 digits, or -1 when the run holds fifteen digits or fewer or has no such part. It
-// stops reading at the sixteenth digit, so a run of any length costs at most a few dozen bytes.
-func longestPhonePrefix(text string, start, end int) int {
-	cut, digits := -1, 0
+// phoneCut returns where to cut the international run at [start,end), which holds more than
+// fifteen digits, or -1 when it must not be cut. A cut is the end of a group, before a separator,
+// where three things hold: the part before it stands on its own (boundedBy), it holds 8 to 15
+// digits (validPhone), and what follows it in the run begins with a number the national rule
+// accepts (nationalNumberAt). The earliest such cut is taken, because the number found after it
+// is whole, and any later cut would put part or all of that number into the international token
+// ("+1 555 010 1234 (555) 010-1234" is cut before the parenthesis, never after "(555").
+//
+// The first test is implied by the third: the part before can only fail to stand on its own here
+// when a single "." or "-" and a digit follow it, and then the number after it is refused by the
+// same boundary rule. It is kept so that the cut states the whole plus rule for what it masks.
+//
+// It reads at most fifteen digits of the run, and nationalNumberAt reads a bounded window after
+// each candidate, so a run of any length costs a few hundred bytes here.
+func phoneCut(text string, start, end int) int {
+	digits := 0
 	for i := start + 1; i < end; i++ {
 		if !isDigit(text[i]) {
 			continue
 		}
 		digits++
 		if digits > 15 {
-			return cut
+			return -1
 		}
-		if i+1 < end && !isDigit(text[i+1]) && boundedBy(text, start, i+1) && validPhone(text[start:i+1]) {
-			cut = i + 1
+		if i+1 < end && !isDigit(text[i+1]) && boundedBy(text, start, i+1) && validPhone(text[start:i+1]) &&
+			nationalNumberAt(text, i+1, end) {
+			return i + 1
 		}
 	}
 	return -1
+}
+
+// nationalWindow is how far past a cut nationalNumberAt reads: the separator run before the next
+// group (at most two bytes) and the longest match nationalPhoneRe can make (21 bytes: an opening
+// and a closing parenthesis, four groups of at most four digits and three separators). Every match
+// that begins at that group fits inside it, so the first match in the window is the first match
+// in the whole rest of the run whenever it begins there.
+const nationalWindow = 2 + 21
+
+// nationalNumberAt reports whether the run text[from:end], which begins at a separator, begins
+// with a national number the national rule accepts on its own terms: the first match of
+// nationalPhoneRe in it has nothing but separators before it, stands on its own in the whole text
+// (boundedBy) and passes validPhone. A match that begins inside the next group, after a digit, is
+// a piece of something else and does not count.
+func nationalNumberAt(text string, from, end int) bool {
+	window := text[from:min(end, from+nationalWindow)]
+	m := nationalPhoneRe.FindStringIndex(window)
+	if m == nil || strings.ContainsAny(window[:m[0]], "0123456789") {
+		return false
+	}
+	s, e := from+m[0], from+m[1]
+	return boundedBy(text, s, e) && validPhone(text[s:e])
 }
 
 // boundedBy reports whether the match at [start,end) stands on its own rather than in the middle

@@ -324,26 +324,34 @@ telephone number and an IBAN, in `Title` and `Text` only.
   happened to stop at. Three shape rules keep ordinary text out of that run: **a separator is at
   most two characters** (a closing parenthesis and a space is the longest a number needs), **a
   group is two digits or more**, except the one right after a country code of one to three
-  digits, which may be one (Vienna's
-  `+43 1 234567890`, Paris's `+33 1 23 45 67 89`), and **no country code begins with zero**. A run
-  of **more than fifteen digits** is most often a number with something after it, so its longest
-  leading part that ends after a group, stands on its own and holds 8 to 15 digits is the number,
-  and the rest is read as text with no plus in front (`+62 812-3456-7890 0812-3456-7890` is two
-  numbers, `+62 812 3456 7890 12345` is one and a group). That part is exactly what this rule
-  masks if the text stopped there, so the cut takes nothing the rule would not. And **a national
-  number inside a refused plus run is judged on its own terms**, by the national rule, never by the
-  plus (`x+1 555-010-1234` masks `555-010-1234`); one right after a plus does not stand on its own
-  and is not taken (`+0812-3456-7890`). **What this costs, named like the year rule's class:** a
+  digits, which may be one (Vienna's `+43 1 234567890`, Paris's `+33 1 23 45 67 89`), and **no
+  country code begins with zero**. A run of **more than fifteen digits** is not one number, and
+  nothing in it says where a number would end, so it is **refused whole: a miss on purpose**,
+  because this rule refuses to guess (`+4111 1111 1111 1111`, `+62 812 3456 7890 12345`,
+  `+2026 11 29 12 30 45 00`, `+44 20 7946 0958 192.168.100.200` all stay as written). The one
+  exception is evidence of a second number: **the run is cut only before a number the national
+  rule accepts on its own terms**, at the end of a group where the part before it stands on its
+  own and holds 8 to 15 digits, at the earliest such place, so that the second number is whole.
+  The part before is masked under this rule and the rest of the run is read by the national rule
+  alone, so an address, a release or a total after the second number stays as written
+  (`+62 812-3456-7890 0812-3456-7890` and `+1 555 010 1234 (555) 010-1234` are two numbers, and
+  `+44 20 7946 0958 0812-3456-7890  192.168.100.200` keeps its address). What the cut inherits
+  is the national rule's own over-reach: a list of three four digit ids is a number to it, so
+  `ids +1001 1002 1003 1004 1005` is cut and masked as two. And **a national number inside a
+  refused plus run is judged on its own terms**, by the national rule, never by the plus
+  (`x+1 555-010-1234` masks `555-010-1234`); one right after a plus does not stand on its own and
+  is not taken (`+0812-3456-7890`). **What this costs, named like the year rule's class:** a
   group of digits after a number is taken with it while the whole holds fifteen digits or fewer,
   so `+49 30 123456 10115 Berlin` loses its postcode with the phone, and the postcode is stored in
   `redaction_map`. Telling a postcode from a last phone group is not something a pattern can do,
-  and before #89 the same text leaked the phone instead. Ordinary text after a plus that holds 8
-  to 15 digits is masked too: an epoch in milliseconds (`+1732881234567`), dotted and spaced runs
-  after a one digit country code (`+2.0.20261129`, `+1.2.34.56.78`, `+1 2 34 56 78`), a date
-  (`+20 1 2026-11-29`), two runs behind one space (`+1343373328 58855`), and a card number after a
-  plus loses its first twelve digits to the cut (`+1234 5678 9012 3456`). **Missed on purpose:** a
-  number written with a spaced dash (`+62 812 - 3456 - 7890`), because a three character separator
-  would let a plus reach across ordinary punctuation, and a miss is recoverable.
+  and before #89 the same text leaked the phone instead. Ordinary text after a plus is masked too
+  when the whole run holds 8 to 15 digits: an epoch in milliseconds (`+1732881234567`), dotted
+  and spaced runs after a one digit country code (`+2.0.20261129`, `+1.2.34.56.78`,
+  `+1 2 34 56 78`), a date (`+20 1 2026-11-29`), and two runs behind one space
+  (`+1343373328 58855`). **Missed on purpose:** a run of more than fifteen digits with no
+  national number in it, as above, and a number written with a spaced dash
+  (`+62 812 - 3456 - 7890`), because a three character separator would let a plus reach across
+  ordinary punctuation, and a miss is recoverable.
 - **One delivery may map at most `MaxSecretsPerDelivery` (1,024) distinct values.** Everything the
   masker finds becomes a permanent row, in one statement, and the text it scans comes from a
   sender: `ingress.DefaultMaxBody` and `record.MaxText` are both 1 MiB, which is tens of thousands

@@ -3,6 +3,7 @@ package pipeline_test
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -397,23 +398,74 @@ func TestAnInternationalNumberIsMaskedWhole(t *testing.T) {
 		// the boundary rule refuses, and the national number after it is masked on its own terms.
 		{"x+1 555-010-1234", "x+1 [phone:TOKEN0]", "a refused international run, with a national number in it"},
 
-		// A run of more than fifteen digits is cut after its longest leading part that stands on
-		// its own and holds 8 to 15, and the rest is read without the plus. Refused whole, each
-		// of these leaked both numbers.
+		// A run of more than fifteen digits is cut only before a second number that the national
+		// rule accepts on its own terms, and at the earliest such place, so that the second number
+		// is whole. Refused whole, each of these leaked both numbers.
 		{"+62 812-3456-7890 0812-3456-7890", "[phone:TOKEN0] [phone:TOKEN1]", "two numbers behind one space"},
 		{"+1 555 010 1234 0812-3456-7890", "[phone:TOKEN0] [phone:TOKEN1]",
 			"two numbers, and the cut is not after 0812, where a dash follows"},
-		{"+62 812 3456 7890 12345", "[phone:TOKEN0] 12345", "a number and a group that is not one"},
+		{"+1 555 010 1234 (555) 010-1234", "[phone:TOKEN0] [phone:TOKEN1]",
+			"the cut is before the parenthesis, so no part of the second number is left"},
+		{"+1 555 010 1234 555 010 1234", "[phone:TOKEN0] [phone:TOKEN1]",
+			"the same number twice: 555 010 1234 is one the national rule accepts"},
+		{"+1 2345 6789 012 3456 7890", "[phone:TOKEN0] [phone:TOKEN1]",
+			"the only cut before a national number is after 6789"},
+		{"+44 20 7946 012 345 6789) 012 3456", "[phone:TOKEN0] [phone:TOKEN1]) 012 3456",
+			"two cuts are before a national number, and the earliest keeps 012 345 6789 whole"},
+		// The evidence is what the national rule accepts, and it accepts a list of three ids of
+		// four digits ("ids 1003 1004 1005" is masked on main too), so this list is cut and both
+		// parts are masked. The over-reach is the national rule's, and the cut inherits it.
+		{"ids +1001 1002 1003 1004 1005", "ids [phone:TOKEN0] [phone:TOKEN1]",
+			"1003 1004 1005 is a number to the national rule, so the cut is taken"},
+
+		// The rest of a cut run is judged by the whole national rule: the number after the cut
+		// passes it, and an address, a release or a total after that number does not.
+		{"+44 20 7946 0958 0812-3456-7890  192.168.100.200", "[phone:TOKEN0] [phone:TOKEN1]  192.168.100.200",
+			"an IPv4 address after the second number"},
+		{"+44 20 7946 0958 0812-3456-7890  2024.100.200", "[phone:TOKEN0] [phone:TOKEN1]  2024.100.200",
+			"a release after the second number"},
+		{"+44 20 7946 0958 0812-3456-7890  100.200.300", "[phone:TOKEN0] [phone:TOKEN1]  100.200.300",
+			"an invoice total after the second number"},
+		{"+44 20 7946 0958 0812-3456-7890  0813-1111-22223", "[phone:TOKEN0] [phone:TOKEN1]  0813-1111-22223",
+			"and the boundary rule: 0813-1111-2222 is glued to a digit"},
+		// The number after the cut is read far enough to see a fourth group, which makes it an
+		// address and no evidence: nothing is cut, and the run is refused whole.
+		{"+44 20 7946 0958 (0812) 3456 7890 1234", "+44 20 7946 0958 (0812) 3456 7890 1234",
+			"a fourth group after the second number"},
+
+		// Without a national number after the cut there is no evidence of where the number ends,
+		// and the run is refused whole: a miss on purpose (ADR 12 section 5 refuses to guess).
+		// Each of these is what main gives, except the date and time, which main took partly,
+		// because its pattern stopped at five groups.
+		{"+44 20 7946 0958 192.168.100.200", "+44 20 7946 0958 192.168.100.200", "a phone, then an IPv4 address"},
+		{"+44 20 7946 0958 2024.100.200", "+44 20 7946 0958 2024.100.200", "a phone, then a release"},
+		{"+44 20 7946 0958 100.200.300", "+44 20 7946 0958 100.200.300", "a phone, then an invoice total"},
+		{"+4111 1111 1111 1111", "+4111 1111 1111 1111", "a card number after a plus"},
+		{"+1234 5678 9012 3456", "+1234 5678 9012 3456", "another"},
+		{"+2026 11 29 12 30 45 00", "+2026 11 29 12 30 45 00", "a date and a time"},
+		{"+20261129 123045 1234", "+20261129 123045 1234", "a date, a time and a reference"},
+		{"+89 3704 0044 0532 0130 00", "+89 3704 0044 0532 0130 00", "the digits of an account number"},
+		{"order +1234567890 1234567890", "order +1234567890 1234567890", "two runs of ten digits"},
+		{"+62 812 3456 7890 12345", "+62 812 3456 7890 12345", "a number and a group that is not one"},
 		{"+49 30 123456789012", "+49 30 123456789012", "no part of sixteen digits stands alone with eight"},
-		{"+62 812 3456 7890(0812) 3456-7890", "[phone:TOKEN0](0812) 3456-7890",
-			"the rest is judged by what is really on its left, and a digit is glued to it"},
+		{"+1234 5678 9012 3456 1900 654 321", "+1234 5678 9012 3456 1900 654 321",
+			"1900 654 321 is refused by the year rule, so it is no evidence"},
+		// A refused run is still read by the national scan, as a run glued to a word is: here the
+		// number after the plus run's first group stands on its own and is masked under the
+		// national rule, and (0812) 3456-7890, glued to a digit, is not the evidence a cut needs.
+		{"+62 812 3456 7890(0812) 3456-7890", "+62 [phone:TOKEN0](0812) 3456-7890",
+			"the second number is glued to a digit, so there is no cut"},
+		// Two national numbers behind one space leak, inside a plus run as outside one (#96): the
+		// national pattern takes the next number's first group as a fourth group, and four groups
+		// is an address. Pinned as it is until that issue is fixed.
+		{"+44 20 7946 0958 0812-3456-7890 0812-3456-7890", "+44 20 7946 0958 0812-3456-7890 0812-3456-7890",
+			"two national numbers behind one space after a phone (#96)"},
 
 		// What a run that takes every group costs, pinned so that it stays a decision (ADR 12
 		// section 5). A group of digits after a number is taken with it while the whole holds
 		// fifteen digits or fewer, so the postcode goes with the phone and is stored with it.
 		{"+49 30 123456 10115 Berlin", "[phone:TOKEN0] Berlin", "a postcode after a number, taken with it"},
 		{"+62 812 3456 7890 12 apples", "[phone:TOKEN0] apples", "a count after a number, taken with it"},
-		{"+1234 5678 9012 3456", "[phone:TOKEN0] 3456", "a card number after a plus is cut like a phone"},
 		// Each of these is ordinary text after a plus with 8 to 15 digits in it, and the plus is
 		// enough: an epoch in milliseconds, dotted runs, single digit lists ending in pairs, a date.
 		{"+1732881234567", "[phone:TOKEN0]", "an epoch in milliseconds"},
@@ -436,53 +488,148 @@ func TestAnInternationalNumberIsMaskedWhole(t *testing.T) {
 	}
 }
 
-// spelling is a number written the way a person might, together with what the property needs to
-// know about it: how many digits it holds, and every place it could be cut after a group.
+// spelling is a number written the way a person might, kept as the groups and separators the
+// generator wrote, which is everything the property's oracle reads.
 type spelling struct {
 	text   string
 	digits int
-	cuts   []spellingCut
+	parts  []spellingPart
 }
 
-// spellingCut is the end of a group that is not the last: the bytes and the digits before it, and
-// whether the separator after it lets the part before it stand on its own. A single "." or "-"
-// does not (a digit follows it, which is a dotted or dashed run cut short); a space, a
-// parenthesis and any two character separator do.
-type spellingCut struct {
-	bytes, digits int
-	standsAlone   bool
+// spellingPart is one group of digits and the separator written before it (empty before the
+// country code), with the byte offset in text where the separator begins.
+type spellingPart struct {
+	sep, digits string
+	at          int
 }
 
-// group adds a group of digits behind sep, which is empty only before the first.
+// group adds a group of digits behind sep. An empty sep joins the group to the one before it.
 func (sp *spelling) group(sep, digits string) {
-	if sp.text != "" {
-		sp.cuts = append(sp.cuts, spellingCut{
-			bytes:       len(sp.text),
-			digits:      sp.digits,
-			standsAlone: sep != "" && (len(sep) == 2 || strings.ContainsAny(sep[:1], " ()")),
-		})
-	}
+	sp.parts = append(sp.parts, spellingPart{sep: sep, digits: digits, at: len(sp.text)})
 	sp.text += sep + digits
 	sp.digits += len(digits)
 }
 
-// international is the international number the masker must find in sp, by ADR 12 section 5: all
-// of it when it holds 8 to 15 digits; when it holds more, its longest leading part that stands on
-// its own and holds 8 to 15; and otherwise nothing.
-func (sp spelling) international() string {
-	switch {
-	case sp.digits >= 8 && sp.digits <= 15:
-		return sp.text
-	case sp.digits > 15:
-		want := ""
-		for _, c := range sp.cuts {
-			if c.standsAlone && c.digits >= 8 && c.digits <= 15 {
-				want = sp.text[:c.bytes]
-			}
+// spellingRun is a run of digits with nothing between them, as a reader sees it: the groups the
+// generator joined with an empty separator are one run.
+type spellingRun struct {
+	sep, digits string
+	at, end     int // where its separator begins, and the byte after its last digit
+	before      int // the digits in every run before it
+}
+
+func (sp spelling) runs() []spellingRun {
+	var out []spellingRun
+	total := 0
+	for _, p := range sp.parts {
+		if p.sep == "" && len(out) > 0 {
+			last := &out[len(out)-1]
+			last.digits += p.digits
+			last.end = p.at + len(p.digits)
+		} else {
+			out = append(out, spellingRun{sep: p.sep, digits: p.digits, at: p.at, end: p.at + len(p.sep) + len(p.digits), before: total})
 		}
-		return want
+		total += len(p.digits)
 	}
-	return ""
+	return out
+}
+
+// standsAlone is ADR 12's boundary rule for the end of a part cut before sep: a single "." or
+// "-" does not let it stand alone (a digit follows, so it is a dotted or dashed run cut short), a
+// space, a parenthesis and any two character separator do.
+func standsAlone(sep string) bool {
+	return sep != "" && (len(sep) == 2 || strings.ContainsAny(sep[:1], " ()"))
+}
+
+// nationalAt is the national number that begins at runs[j], or "" when none does, by the national
+// rule of ADR 12 section 5 written again from the generator's groups and never from the pattern:
+// three groups of three or four digits, the first optionally in parentheses and followed by one
+// of " ", ".", "-" or ") ", the second by one of " ", ".", "-"; no fourth group behind a single
+// separator, since four groups is an address; at least one group of four digits; a first group
+// that is not a year; and nothing on its left that would glue it to the part before (a digit, a
+// "." or a "-").
+func (sp spelling) nationalAt(runs []spellingRun, j int) string {
+	if j+2 >= len(runs) {
+		return ""
+	}
+	a, b, c := runs[j], runs[j+1], runs[j+2]
+	from := a.at + len(a.sep)
+	var left byte // the character right before the number
+	if strings.HasSuffix(a.sep, "(") {
+		from-- // the parenthesis is part of the number
+		if len(a.sep) < 2 {
+			return "" // a digit is right before the parenthesis
+		}
+		left = a.sep[len(a.sep)-2]
+	} else {
+		left = a.sep[len(a.sep)-1]
+	}
+	if left == '.' || left == '-' {
+		return ""
+	}
+	sized := func(r spellingRun) bool { return len(r.digits) == 3 || len(r.digits) == 4 }
+	if !sized(a) || !sized(b) || !sized(c) {
+		return ""
+	}
+	if !slices.Contains([]string{" ", ".", "-", ") "}, b.sep) || !slices.Contains([]string{" ", ".", "-"}, c.sep) {
+		return ""
+	}
+	if j+3 < len(runs) && slices.Contains([]string{" ", ".", "-"}, runs[j+3].sep) {
+		return "" // a fourth group: an address or a build number, or a number cut short
+	}
+	if len(a.digits) != 4 && len(b.digits) != 4 && len(c.digits) != 4 {
+		return ""
+	}
+	if aYear(a.digits) {
+		return ""
+	}
+	return sp.text[from:c.end]
+}
+
+// expected is what the masker must find in sp, by ADR 12 section 5: the international number, and
+// the national number after it when the run is cut. A run of 8 to 15 digits is one number, whole.
+// A longer one is cut only at the end of a run where the part before stands alone with 8 to 15
+// digits and a national number begins right after, at the earliest such place, so that the
+// second number is whole. Otherwise nothing is international.
+func (sp spelling) expected() (international, national string) {
+	if sp.digits >= 8 && sp.digits <= 15 {
+		return sp.text, ""
+	}
+	if sp.digits < 8 {
+		return "", ""
+	}
+	runs := sp.runs()
+	for j := 1; j < len(runs); j++ {
+		before := runs[j].before
+		if before > 15 {
+			break
+		}
+		if before < 8 || !standsAlone(runs[j].sep) {
+			continue
+		}
+		if n := sp.nationalAt(runs, j); n != "" {
+			return sp.text[:runs[j].at], n
+		}
+	}
+	return "", ""
+}
+
+// nationalShape reports whether v, a phone value found without a plus, is one the national rule
+// accepts: three groups, nine to fifteen digits, a group of four, a first group that is not a
+// year. It is the check on everything past a cut, written from ADR 12 and not from validPhone.
+func nationalShape(v string) bool {
+	groups := strings.FieldsFunc(v, func(r rune) bool { return r < '0' || r > '9' })
+	digits, four := 0, false
+	for _, g := range groups {
+		digits += len(g)
+		four = four || len(g) == 4
+	}
+	return !strings.HasPrefix(v, "+") && len(groups) == 3 && digits >= 9 && digits <= 15 && four && !aYear(groups[0])
+}
+
+// aYear is ADR 12's year rule for a first group: four digits that begin with 19 or 20.
+func aYear(g string) bool {
+	return len(g) == 4 && (strings.HasPrefix(g, "19") || strings.HasPrefix(g, "20"))
 }
 
 // e164Spelling writes a number of the given digit count the way a person might: a plus, a
@@ -498,7 +645,8 @@ func e164Spelling(r *rand.Rand, digits int) spelling {
 	}
 	d[0] = byte('1' + r.IntN(9)) // a country code never begins with zero
 	cc := min(1+r.IntN(3), digits)
-	sp := spelling{text: "+" + string(d[:cc]), digits: cc}
+	sp := spelling{text: "+"}
+	sp.group("", string(d[:cc]))
 	rest := d[cc:]
 	for least := 1; len(rest) > 0; least = 2 {
 		n := min(least+r.IntN(6), len(rest))
@@ -511,36 +659,76 @@ func e164Spelling(r *rand.Rand, digits int) spelling {
 	return sp
 }
 
-// spellingContexts are the places a number is written in, each with nothing glued to it. The last
-// two put a group of digits after it, behind one space, which is where the whole-run rule decides
-// between taking the group with the number, cutting before it, and refusing both: a count, and a
-// postcode.
-var spellingContexts = []struct{ format, follow string }{
-	{"%s", ""}, {" %s ", ""}, {"x %s y", ""}, {"call %s now", ""}, {"(%s)", ""}, {"%s, then", ""},
-	{"tel: %s.", ""}, {"%s apples", "12"}, {"%s Berlin", "10115"},
+// spellingContexts are the places a number is written in, each with nothing glued to it. Those
+// with groups to follow write them after the number, in the same run: a count and a postcode,
+// where the whole-run rule decides between taking the group with the number and refusing both;
+// a national number, in the spellings the cut must find whole; and a national number followed by
+// an address, a release, a total and a number glued to a digit, which the national rule refuses
+// and which must stay as written past the cut.
+var spellingContexts = []struct {
+	format string
+	follow [][2]string
+}{
+	{"%s", nil}, {" %s ", nil}, {"x %s y", nil}, {"call %s now", nil}, {"(%s)", nil}, {"%s, then", nil},
+	{"tel: %s.", nil},
+	{"%s apples", [][2]string{{" ", "12"}}},
+	{"%s Berlin", [][2]string{{" ", "10115"}}},
+	{"%s", [][2]string{{" ", "0812"}, {"-", "3456"}, {"-", "7890"}}},
+	{"call %s now", [][2]string{{" (", "555"}, {") ", "010"}, {"-", "1234"}}},
+	{"%s.", [][2]string{{" ", "555"}, {" ", "010"}, {" ", "1234"}}},
+	{"%s", [][2]string{{" ", "0812"}, {"-", "3456"}, {"-", "7890"}, {"  ", "192"}, {".", "168"}, {".", "100"}, {".", "200"}}},
+	{"%s", [][2]string{{" ", "0812"}, {"-", "3456"}, {"-", "7890"}, {"  ", "2024"}, {".", "100"}, {".", "200"}}},
+	{"%s", [][2]string{{" ", "0812"}, {"-", "3456"}, {"-", "7890"}, {"  ", "100"}, {".", "200"}, {".", "300"}}},
+	{"%s", [][2]string{{" ", "0812"}, {"-", "3456"}, {"-", "7890"}, {"  ", "0813"}, {"-", "1111"}, {"-", "22223"}}},
 }
 
-// checkE164Spelling is the property itself: the international number found is the one
-// spelling.international names, as one phone token, and the text around it is untouched. When the
-// run holds fifteen digits or fewer it is the only phone; past that, what is left after the cut
-// may hold a national number, which the national rule judges on its own and this does not.
+// standsAloneIn reports whether v is written somewhere in text with nothing glued to it, by ADR
+// 12's boundary rule: no letter or digit on either side, no "+", "." or "-" on its left, and no
+// "." or "-" followed by a digit on its right.
+func standsAloneIn(text, v string) bool {
+	glued := func(c byte) bool { return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+	for from := 0; ; {
+		i := strings.Index(text[from:], v)
+		if i < 0 {
+			return false
+		}
+		i += from
+		j := i + len(v)
+		left := i == 0 || !glued(text[i-1]) && !strings.ContainsRune("+.-", rune(text[i-1]))
+		dashed := j+1 < len(text) && (text[j] == '.' || text[j] == '-') && text[j+1] >= '0' && text[j+1] <= '9'
+		right := j == len(text) || !glued(text[j]) && !dashed
+		if left && right {
+			return true
+		}
+		from = i + 1
+	}
+}
+
+// checkE164Spelling is the property itself. The international number found is the one
+// spelling.expected names, as one phone token, and nothing else is taken as one. When the run is
+// cut, the national number after the cut is found too, whole. And every other phone found is one
+// the national rule accepts and stands on its own in the text, so nothing past a cut is masked
+// that the national rule refuses.
 func checkE164Spelling(t *testing.T, r *rand.Rand) {
 	t.Helper()
 	sp := e164Spelling(r, 1+r.IntN(20))
 	number := sp.text
 	ctx := spellingContexts[r.IntN(len(spellingContexts))]
-	if ctx.follow != "" {
-		sp.group(" ", ctx.follow)
+	for _, g := range ctx.follow {
+		sp.group(g[0], g[1])
 	}
 	text := fmt.Sprintf(ctx.format, sp.text)
-	want := sp.international()
+	want, wantNational := sp.expected()
 	var phones, international []string
 	for _, sec := range pipeline.Find(text).Secrets() {
-		if sec.Kind == pipeline.KindPhone {
-			phones = append(phones, sec.Value)
-			if strings.HasPrefix(sec.Value, "+") {
-				international = append(international, sec.Value)
-			}
+		if sec.Kind != pipeline.KindPhone {
+			continue
+		}
+		phones = append(phones, sec.Value)
+		if strings.HasPrefix(sec.Value, "+") {
+			international = append(international, sec.Value)
+		} else if !nationalShape(sec.Value) || !standsAloneIn(text, sec.Value) {
+			t.Fatalf("%d digits in %q (number %q): %q was masked, and the national rule refuses it", sp.digits, text, number, sec.Value)
 		}
 	}
 	if want == "" {
@@ -554,6 +742,9 @@ func checkE164Spelling(t *testing.T, r *rand.Rand) {
 	}
 	if sp.digits <= 15 && len(phones) != 1 {
 		t.Fatalf("%d digits in %q: found %q, want only %q", sp.digits, text, phones, want)
+	}
+	if wantNational != "" && !slices.Contains(phones, wantNational) {
+		t.Fatalf("%d digits in %q: found %q, want %q and, after the cut, %q whole", sp.digits, text, phones, want, wantNational)
 	}
 }
 
