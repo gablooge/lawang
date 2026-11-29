@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -56,43 +59,128 @@ type readmeStep struct {
 
 var (
 	responseMarker = regexp.MustCompile(`^<!-- response: ([A-Z]+) (/\S*) (\d{3}) -->$`)
-	curlURL        = regexp.MustCompile(`"\$LAWANG_API_URL(/[^"]*)"`)
-	curlMethod     = regexp.MustCompile(`(?:^|\s)-X\s+([A-Z]+)(?:\s|$)`)
-	curlData       = regexp.MustCompile(`(?:^|\s)--data\s+'([^']*)'`)
-	printfPipe     = regexp.MustCompile(`^printf '([^']*)' "\$([A-Z_]+)" \| curl `)
+	curlURL        = regexp.MustCompile(`^"\$LAWANG_API_URL(/[^"$]*)"$`)
+	curlData       = regexp.MustCompile(`^'([^']*)'$`)
+	curlMethod     = regexp.MustCompile(`^(GET|POST|DELETE|PUT|PATCH)$`)
+	printfPipe     = regexp.MustCompile(`^printf '([^'$]*)' "\$([A-Z_]+)" \| (curl .*)$`)
+	// shellVar is a parameter expansion, in any of its spellings.
+	shellVar = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)?`)
 )
 
-// curlStep reads the request out of one logical curl command line.
+// The only variables a curl command of the reference may name. The operator token reaches curl
+// only through the header file, and the provider credential only on stdin: a token named on a
+// curl command line is in its argv, which every process on the machine can read.
+var curlVars = map[string]bool{"LAWANG_API_URL": true, "LAWANG_AUTH": true}
+
+// curlWords splits a command into words the way the shell does for the quoting the reference
+// uses: single and double quotes, kept in the word, and no escapes.
+func curlWords(cmd string) ([]string, error) {
+	var (
+		words []string
+		cur   strings.Builder
+		quote rune
+		in    bool
+	)
+	for _, r := range cmd {
+		switch {
+		case quote != 0:
+			cur.WriteRune(r)
+			if r == quote {
+				quote = 0
+			}
+		case r == '\'' || r == '"':
+			quote, in = r, true
+			cur.WriteRune(r)
+		case r == ' ':
+			if in {
+				words = append(words, cur.String())
+				cur.Reset()
+				in = false
+			}
+		default:
+			cur.WriteRune(r)
+			in = true
+		}
+	}
+	if quote != 0 {
+		return nil, errors.New("an unclosed quote")
+	}
+	if in {
+		words = append(words, cur.String())
+	}
+	return words, nil
+}
+
+// curlStep reads the request out of one logical curl command line. It refuses every curl option
+// the reference has no use for and every variable but the two curlVars names, so that the rule the
+// reference opens with (no token on a command line) is a test and not a convention, and so that a
+// command cannot send something the walkthrough does not.
 func curlStep(cmd string) (readmeStep, error) {
 	var s readmeStep
-	u := curlURL.FindStringSubmatch(cmd)
-	if u == nil {
-		return s, fmt.Errorf("the curl command names no \"$LAWANG_API_URL/...\": %s", cmd)
-	}
-	s.target = u[1]
-	s.auth = strings.Contains(cmd, `-H @"$LAWANG_AUTH"`)
-	switch {
-	case curlData.MatchString(cmd):
-		s.body = []byte(curlData.FindStringSubmatch(cmd)[1])
-	case strings.Contains(cmd, "--data-binary @-"):
-		m := printfPipe.FindStringSubmatch(cmd)
-		if m == nil || strings.Count(m[1], "%s") != 1 {
-			return s, fmt.Errorf("a body on stdin comes from printf '<one %%s>' \"$VAR\" | curl: %s", cmd)
+	stdin := ""
+	if m := printfPipe.FindStringSubmatch(cmd); m != nil {
+		if strings.Count(m[1], "%s") != 1 {
+			return s, fmt.Errorf("a body on stdin is printf '<one %%s>' \"$VAR\" | curl: %s", cmd)
 		}
 		v, ok := referenceEnv[m[2]]
 		if !ok {
 			return s, fmt.Errorf("$%s has no value in referenceEnv", m[2])
 		}
-		s.body = []byte(strings.Replace(m[1], "%s", v, 1))
-	case strings.Contains(cmd, " -d") || strings.Contains(cmd, "--data"):
-		return s, fmt.Errorf("a body is given as --data '<json>' or piped to --data-binary @-: %s", cmd)
+		stdin, cmd = strings.Replace(m[1], "%s", v, 1), m[3]
+	} else if !strings.HasPrefix(cmd, "curl ") {
+		return s, fmt.Errorf("a step is curl, or printf piped to curl: %s", cmd)
 	}
-	s.method = http.MethodGet
-	if s.body != nil {
-		s.method = http.MethodPost
+	for _, m := range shellVar.FindAllStringSubmatch(cmd, -1) {
+		if !curlVars[m[1]] || strings.HasPrefix(m[0], "${") {
+			return s, fmt.Errorf("the curl command names %s: only $LAWANG_API_URL and $LAWANG_AUTH may appear in one, "+
+				"so that no token is ever in curl's argv: %s", m[0], cmd)
+		}
 	}
-	if m := curlMethod.FindStringSubmatch(cmd); m != nil {
-		s.method = m[1]
+	words, err := curlWords(cmd)
+	if err != nil {
+		return s, fmt.Errorf("%w: %s", err, cmd)
+	}
+	s.method = ""
+	for i := 1; i < len(words); i++ {
+		w, next := words[i], ""
+		if i+1 < len(words) {
+			next = words[i+1]
+		}
+		switch {
+		case w == "-sS":
+		case w == "-H" && next == `@"$LAWANG_AUTH"`:
+			s.auth = true
+			i++
+		case w == "-H" && next == `'Content-Type: application/json'`:
+			i++
+		case w == "-X" && curlMethod.MatchString(next):
+			s.method = next
+			i++
+		case w == "--data" && curlData.MatchString(next) && s.body == nil:
+			s.body = []byte(curlData.FindStringSubmatch(next)[1])
+			i++
+		case w == "--data-binary" && next == "@-" && stdin != "" && s.body == nil:
+			s.body = []byte(stdin)
+			i++
+		case curlURL.MatchString(w) && s.target == "":
+			s.target = curlURL.FindStringSubmatch(w)[1]
+		default:
+			return s, fmt.Errorf("the curl word %q is not one the reference uses (-sS, -H @\"$LAWANG_AUTH\", "+
+				"-H 'Content-Type: application/json', -X <METHOD>, --data '<json>', --data-binary @- after printf, "+
+				"and one \"$LAWANG_API_URL/...\"): %s", w, cmd)
+		}
+	}
+	if s.target == "" {
+		return s, fmt.Errorf("the curl command names no \"$LAWANG_API_URL/...\": %s", cmd)
+	}
+	if stdin != "" && s.body == nil {
+		return s, fmt.Errorf("printf pipes a body to a curl command that does not read it: %s", cmd)
+	}
+	if s.method == "" {
+		s.method = http.MethodGet
+		if s.body != nil {
+			s.method = http.MethodPost
+		}
 	}
 	return s, nil
 }
@@ -259,6 +347,7 @@ func TestTheReferenceWalkthroughIsWhatTheAPIAnswers(t *testing.T) {
 	if len(steps) == 0 {
 		t.Fatal("README.md has no steps")
 	}
+	answers, examples := newNormalizer(false), newNormalizer(true)
 	for _, st := range steps {
 		token := ""
 		if st.auth {
@@ -274,30 +363,62 @@ func TestTheReferenceWalkthroughIsWhatTheAPIAnswers(t *testing.T) {
 				st.line, st.method, st.target, r.status, st.status, r.body)
 			continue
 		}
-		got, err := normalized(r.body)
+		got, err := answers.normalize(r.body)
 		if err != nil {
 			t.Fatalf("README.md:%d: the API's answer: %v", st.line, err)
 		}
-		want, err := normalized(st.response)
+		want, err := examples.normalize(st.response)
 		if err != nil {
 			t.Fatalf("README.md:%d: the reference's example: %v", st.line, err)
 		}
 		if !reflect.DeepEqual(got, want) {
-			t.Errorf("README.md:%d: %s %s answered\n  %s\nand the reference shows\n  %s",
-				st.line, st.method, st.target, bytes.TrimSpace(r.body), bytes.TrimSpace(st.response))
+			gotJSON, _ := json.Marshal(got)
+			wantJSON, _ := json.Marshal(want)
+			t.Errorf("README.md:%d: %s %s answered\n  %s\nand the reference shows\n  %s\nnormalized, the answer is\n  %s\nand the example\n  %s",
+				st.line, st.method, st.target, bytes.TrimSpace(r.body), bytes.TrimSpace(st.response), gotJSON, wantJSON)
 		}
 	}
 }
 
-// The values normalized compares by shape and not by value, because they differ on every run.
+// The values a normalizer compares by where they first appeared, because they differ on every run.
 var (
 	ulidPattern = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
+	uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	timeKeys    = map[string]bool{"created_at": true, "updated_at": true}
 )
 
-// normalized decodes a body and replaces the timestamps, Lawang's subscription ids and the
-// provider's webhook ids with placeholders, after checking each is the kind of value it stands for.
-func normalized(body []byte) (any, error) {
+// normalizer replaces the timestamps, Lawang's subscription ids and the provider's webhook ids
+// with placeholders numbered by first appearance across a whole walkthrough: the n-th distinct
+// timestamp is "<time#n>" wherever it appears again. One normalizer reads the API's answers and
+// another the reference's examples, so the same value in the API's answers must be the same value
+// in the reference, and two different ones two different ones. That holds the reference's own
+// claims ("comes back unchanged", "keep their ids") without injecting a clock or an id source.
+type normalizer struct {
+	reference bool // the examples: an external id must look like the UUID ClickUp issues
+	seen      map[string]map[string]int
+}
+
+func newNormalizer(reference bool) *normalizer {
+	return &normalizer{reference: reference, seen: map[string]map[string]int{}}
+}
+
+func (n *normalizer) placeholder(kind, value string) string {
+	m := n.seen[kind]
+	if m == nil {
+		m = map[string]int{}
+		n.seen[kind] = m
+	}
+	i, ok := m[value]
+	if !ok {
+		i = len(m) + 1
+		m[value] = i
+	}
+	return fmt.Sprintf("<%s#%d>", kind, i)
+}
+
+// normalize decodes a body and replaces the values above, after checking each is the kind of value
+// it stands for. Keys are walked in order, so the numbering does not depend on map iteration.
+func (n *normalizer) normalize(body []byte) (any, error) {
 	var v any
 	if err := json.Unmarshal(body, &v); err != nil {
 		return nil, fmt.Errorf("not JSON: %w", err)
@@ -306,36 +427,41 @@ func normalized(body []byte) (any, error) {
 	walk = func(v any) (any, error) {
 		switch v := v.(type) {
 		case map[string]any:
-			for k, e := range v {
-				s, isString := e.(string)
+			for _, k := range slices.Sorted(maps.Keys(v)) {
+				s, isString := v[k].(string)
 				switch {
 				case timeKeys[k] && isString:
-					if _, err := time.Parse(time.RFC3339Nano, s); err != nil {
+					ts, err := time.Parse(time.RFC3339Nano, s)
+					if err != nil {
 						return nil, fmt.Errorf("%s is not a timestamp: %q", k, s)
 					}
-					v[k] = "<time>"
+					// By the instant, so that two spellings of one instant are one value.
+					v[k] = n.placeholder("time", strconv.FormatInt(ts.UnixNano(), 10))
 				case k == "id" && isString:
 					if !ulidPattern.MatchString(s) {
 						return nil, fmt.Errorf("id is not a ULID: %q", s)
 					}
-					v[k] = "<id>"
-				case k == "external" && isString && s != "":
-					v[k] = "<external>"
+					v[k] = n.placeholder("id", s)
+				case k == "external" && isString:
+					if n.reference && !uuidPattern.MatchString(s) {
+						return nil, fmt.Errorf("external is %q, and a ClickUp webhook id is a UUID", s)
+					}
+					v[k] = n.placeholder("external", s)
 				default:
-					n, err := walk(e)
+					e, err := walk(v[k])
 					if err != nil {
 						return nil, err
 					}
-					v[k] = n
+					v[k] = e
 				}
 			}
 		case []any:
 			for i, e := range v {
-				n, err := walk(e)
+				e, err := walk(e)
 				if err != nil {
 					return nil, err
 				}
-				v[i] = n
+				v[i] = e
 			}
 		}
 		return v, nil
