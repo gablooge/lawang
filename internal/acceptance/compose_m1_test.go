@@ -299,6 +299,15 @@ func TestComposeAForgedSignatureGets401AndStoresNothing(t *testing.T) {
 	defer s.strict()
 	body := s.bodyFor(a)
 	wrong := []byte("a-secret-the-fake-never-issued")
+	// The last hex digit replaced by a different one. The fake issues a fresh secret per webhook,
+	// so the correct signature is new on every run, and a fixed replacement digit would be the
+	// correct one in one run out of sixteen (the in-process suite signs with a fixed secret and
+	// never meets that).
+	right := sign(a.secret, body)
+	lastDigit := "0"
+	if right[63] == '0' {
+		lastDigit = "1"
+	}
 
 	for _, tc := range []struct{ name, signature string }{
 		{"a signature over the right bytes with the wrong secret", sign(wrong, body)},
@@ -306,7 +315,7 @@ func TestComposeAForgedSignatureGets401AndStoresNothing(t *testing.T) {
 		{"no signature at all", ""},
 		{"a signature that is not hex", strings.Repeat("z", 64)},
 		{"a correct signature with trailing rubbish", sign(a.secret, body) + "zz"},
-		{"a correct signature of the right length but half a byte short", sign(a.secret, body)[:63] + "0"},
+		{"a correct signature of the right length but its last digit changed", right[:63] + lastDigit},
 	} {
 		var got int
 		if tc.signature == "" {
@@ -321,7 +330,6 @@ func TestComposeAForgedSignatureGets401AndStoresNothing(t *testing.T) {
 			t.Fatalf("%s stored %+v, want nothing", tc.name, rows)
 		}
 	}
-	right := sign(a.secret, body)
 	for _, tc := range []struct {
 		name       string
 		signatures []string
