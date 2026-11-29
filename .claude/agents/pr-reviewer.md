@@ -46,6 +46,8 @@ bound by, so you cannot meaningfully approve it: review it as usual, then set
    a name with one here (a fork's `main`) would put a different branch under review, whose diff
    can be empty:
    `git fetch origin && git fetch origin "+refs/pull/NN/head:refs/review/pr/NN" && git checkout --detach refs/review/pr/NN`
+   The ref lives in the repository every worktree shares, so the orchestrator deletes it
+   (`git update-ref -d refs/review/pr/NN`) when it removes your worktree.
 5. The diff under review is `git diff origin/<baseRefName>...HEAD`. Pull requests here are often
    stacked, so the base is frequently another feature branch. Review only this diff; do not
    re-review the base.
@@ -85,7 +87,10 @@ saying what you looked at. "Not applicable" needs a reason.
    create, and that a test double rejects whatever the real system rejects.
 4. **Correctness bugs** of the ordinary kind: error handling, nil, context cancellation, goroutine
    and connection leaks, SQL that does something different under READ COMMITTED than it reads.
-5. `make check` must pass on the head commit. Run it.
+5. `make check` must pass on the head commit. Run it yourself, on every pull request, a fork's
+   included. If it does not finish (for example, Docker cannot pull an image), say in the review
+   and in your final message which step stopped and why, with the commit SHA. Never cite CI's
+   result in place of your own run: the orchestrator then runs it, as `CLAUDE.md` says.
 
 ### B. Security
 

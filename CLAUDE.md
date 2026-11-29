@@ -54,8 +54,10 @@ The cycle for one item:
    implementer's working tree. It sets one label: `review:approved`, `review:changes-requested` or
    `review:needs-maintainer`. The reviewer runs `make check` on every pull request, a fork's
    included. If it could not finish it (for example, Docker could not pull an image), the
-   orchestrator runs `make check` on the same head before reporting, and a red or unfinished local
-   run is reported as such, never replaced by CI's result.
+   orchestrator runs `make check` before reporting, on the commit SHA the reviewer reviewed, in a
+   fresh detached worktree from the same `refs/pull/NN/head` fetch, never in the main checkout. A
+   red or unfinished local run is reported as such, never replaced by CI's result. When a
+   reviewer's worktree is removed, delete its `refs/review/pr/NN` too.
 4. On `review:changes-requested`, run `implementer` in review mode on that pull request, then
    `pr-reviewer` again. At most **three rounds**. If the third still has blocking findings, or the
    two agents disagree on the same point twice, label it `review:needs-maintainer` and stop: that
