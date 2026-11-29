@@ -113,12 +113,16 @@ func TestOnlyADeletionIsIgnored(t *testing.T) {
 		"a message":                      fixture(t, "webhook_message_channel.json"),
 		"an edit":                        fixture(t, "webhook_message_changed.json"),
 		"a message that quotes the word": []byte(`{"type":"event_callback","team_id":"T1","event":{"type":"message","text":"\"message_deleted\""}}`),
-		"the word as the envelope type":  []byte(`{"type":"message_deleted","event":{"type":"message","subtype":"message_deleted"}}`),
-		"another event of that subtype":  []byte(`{"type":"event_callback","event":{"type":"reaction_added","subtype":"message_deleted"}}`),
-		"no event":                       []byte(`{"type":"event_callback","subtype":"message_deleted"}`),
-		"two documents":                  append(deletedBody(team1), []byte(`{}`)...),
-		"bytes that are not UTF-8":       append([]byte("\xff"), deletedBody(team1)...),
-		"nothing":                        nil,
+		"the word as another field":      []byte(`{"type":"event_callback","team_id":"T1","event":{"type":"message","channel_type":"message_deleted"}}`),
+		"an edit of something deleted": []byte(`{"type":"event_callback","team_id":"T1","event":{"type":"message","subtype":"message_changed",` +
+			`"message":{"type":"message","subtype":"message_deleted"}}}`),
+		"a deletion that is not UTF-8":  bytes.Replace(deletedBody(team1), []byte("placeholder deleted"), []byte("placeholder \xff deleted"), 1),
+		"the word as the envelope type": []byte(`{"type":"message_deleted","event":{"type":"message","subtype":"message_deleted"}}`),
+		"another event of that subtype": []byte(`{"type":"event_callback","event":{"type":"reaction_added","subtype":"message_deleted"}}`),
+		"no event":                      []byte(`{"type":"event_callback","subtype":"message_deleted"}`),
+		"two documents":                 append(deletedBody(team1), []byte(`{}`)...),
+		"bytes that are not UTF-8":      append([]byte("\xff"), deletedBody(team1)...),
+		"nothing":                       nil,
 	} {
 		if event, ok := p.Ignored(body); ok {
 			t.Errorf("%s: ignored as %q", name, event)

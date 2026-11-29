@@ -80,10 +80,17 @@ func TestABucketDoesNotHoardTokens(t *testing.T) {
 	}
 }
 
-// A clock that goes backwards credits nothing, and the time it went back is not credited twice
-// when it comes forward again.
+// A clock that goes backwards credits nothing and debits nothing, and the time it went back is not
+// credited twice when it comes forward again.
 func TestAClockThatGoesBackwardsCreditsNothing(t *testing.T) {
 	c := newClock()
+	full := bucket(t, 60, 1, c)
+	c.advance(-time.Hour)
+	if !full.Allow() {
+		t.Fatal("a clock that went back an hour took the token of a full bucket away")
+	}
+	c.advance(time.Hour)
+
 	b := bucket(t, 60, 1, c)
 	if !b.Allow() {
 		t.Fatal("the first token was refused")

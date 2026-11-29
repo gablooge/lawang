@@ -291,7 +291,11 @@ type deletion struct {
 // nothing of the body.
 //
 // It runs on every delivery before anything is verified, so it is cheap first: a body without
-// the quoted word message_deleted is not one, and costs one search. Only a JSON object that is an
+// the quoted word message_deleted is not one, and costs one search. That search is a cost guard:
+// the only body it turns away that the decode would not is one that spells the subtype with a
+// \u escape, which Slack's own encoder never writes for an ASCII letter, so it changes no answer
+// for a delivery Slack sent, and a mutation that removes it survives (Handshake's marker is the
+// same). Only a JSON object that is an
 // event_callback whose event is a message of exactly that subtype is ignored; a message whose
 // text quotes the word is stored as usual.
 func (p *Provider) Ignored(body []byte) (string, bool) {

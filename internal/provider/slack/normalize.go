@@ -195,6 +195,8 @@ func (p *Provider) Normalize(h provider.Hydrated, c provider.Change) ([]record.R
 }
 
 // Degrade builds the record of a message from the event alone, when Hydrate could not reach Slack.
+// The pipeline never asks it to for a rate limit (ErrRateLimited): Slack is busy then, not
+// unreachable, and the delivery is retried and hydrated with its author's name instead.
 //
 // It can, because the event carries what the scope is made of: the channel. The scope comes from
 // the same field through the same function (scopeFor) as the hydrated record's, and so do the

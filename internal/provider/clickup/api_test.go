@@ -565,8 +565,14 @@ func TestTheRateLimiterRefusesAboveItsCapacity(t *testing.T) {
 			t.Fatalf("hydration %d of the burst: %v", i, err)
 		}
 	}
-	if _, err := p.Hydrate(context.Background(), testTenant, changes[0]); !errors.Is(err, clickup.ErrRateLimited) {
+	_, err = p.Hydrate(context.Background(), testTenant, changes[0])
+	if !errors.Is(err, clickup.ErrRateLimited) {
 		t.Fatalf("the third hydration: %v, want ErrRateLimited", err)
+	}
+	// The pipeline tells a rate limit from every other hydration failure by the provider's
+	// sentinel, and retries it rather than degrading it (ClickUp cannot degrade anyway).
+	if !errors.Is(err, provider.ErrRateLimited) {
+		t.Fatalf("the refusal %v does not wrap provider.ErrRateLimited", err)
 	}
 	if n := len(api.seen()); n != 2 {
 		t.Errorf("the API saw %d requests, want 2: a refused request must not be made", n)
