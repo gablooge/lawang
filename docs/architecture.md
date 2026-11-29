@@ -175,6 +175,14 @@ caller this applies to.
 go to the handshake hook, to verification, to the delivery id and into the outbox row. Nothing on
 this path parses or re-serializes them (principle 1).
 
+**The moment of receipt is the edge's, too.** Once the body is whole the edge reads its own clock
+(`ingress.Options.Now`, `time.Now` by default) into `provider.Request.ReceivedAt`, and a scheme
+with a replay window (Slack v0 now, HubSpot v3 later) judges its signed timestamp header against
+that and nothing else: never a header, never a clock the provider reads for itself, which is what
+lets a test put a delivery one second inside and one second outside the window. It is read after
+the body and not when the handler starts, so a sender that trickles a captured body in is judged
+by when it finished. A `Request` with no receive time is a refusal for a scheme that needs one.
+
 **The URL a signature covers comes from configuration.** A provider that signs the request URL
 (HubSpot v3 signs the method, the full request URI, the body and a timestamp) signed the **public**
 URL, and behind a Cloudflare Tunnel or a reverse proxy that is not what the Go server sees. The
@@ -874,6 +882,9 @@ type Request struct {
 	URL    string // the PUBLIC URL, from configuration; empty when none is configured
 	Header Header // readable, with no way to change what another candidate reads
 	Body   []byte // the exact request bytes, never re-serialized, never modified
+	// When the edge finished reading the body, by its own clock (ingress.Options.Now). A replay
+	// window (Slack v0, HubSpot v3) is judged against it; the zero time is a refusal.
+	ReceivedAt time.Time
 }
 
 // Header is the delivery's header fields. It is not an http.Header because the hub hands one
@@ -1020,6 +1031,21 @@ a refused row nor a refused token leaves anything behind. `lawang serve` registe
 with each tenant's token from the vault, calling the API at `LAWANG_CLICKUP_API_URL` (https only,
 unless `LAWANG_INSECURE_PROVIDER_APIS` is true) and registering its webhooks at
 `LAWANG_PUBLIC_BASE_URL` followed by `/ingress/clickup`.
+
+The second is `internal/provider/slack` (B15, [ADR 18](adr/0018-slack-provider.md)): `Provider`,
+`WebhookSource` and, unlike ClickUp, `Degrader`, because a message event carries the channel and
+the channel is all a Slack scope is made of. `Handshake` answers the Events API's
+`url_verification` challenge with the challenge echoed in JSON, checked against the app's signing
+secret when one is configured (`slack.Options.SigningSecret`) and answered unchecked when none is;
+`Verify` is Slack's v0 scheme, `v0:{timestamp}:{body}` under HMAC-SHA256, refused outside five
+minutes of `ReceivedAt` in either direction. A delivery is looked up by its workspace (`team_id`)
+alone, and a subscription row records the workspace and no registration id, because one app and
+one signing secret serve every workspace it is installed in. **Every conversation's scope is
+`slack:channel:{conversation id}`, a direct message's included**: a DM is decided on its own id,
+whose members are its participants, and nothing else marks it, so there is no flag for a sink to
+read. A message's text has Slack's `<...>` link and mention markup unwrapped before masking reads
+it. It implements no `Registrar` yet (B19), so `lawang serve` does not register it, and
+`/ingress/slack` is a 404 like any unregistered provider's.
 
 `Credential` is the one exception at the provider interface, and it stays opaque there. `Registrar`
 cannot be written without naming it, and no two providers' credentials have a field in common, so
