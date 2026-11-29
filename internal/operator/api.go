@@ -186,8 +186,9 @@ func (a *API) fail(w http.ResponseWriter, err error) {
 		status, msg = http.StatusBadRequest, err.Error()
 	case errors.Is(err, hub.ErrInvalidSubscription), errors.Is(err, hub.ErrSubscriptionConflict),
 		errors.Is(err, ErrStoredSinkInvalid):
-		// What the provider issued cannot be stored next to what this tenant already has. It is
-		// not a retry and not an outage; it is a registration somebody has to look at.
+		// Stored state somebody has to look at: what the provider issued cannot be stored next to
+		// what this tenant already has, or what is stored as the tenant's sink is not a sink's
+		// configuration. Not a retry and not an outage, and not the request's fault.
 		status, msg = http.StatusConflict, err.Error()
 	case errors.Is(err, provider.ErrNotConfigured):
 		status, msg = http.StatusServiceUnavailable, err.Error()

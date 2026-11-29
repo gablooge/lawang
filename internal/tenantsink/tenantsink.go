@@ -99,18 +99,38 @@ func checkEndpoint(raw string, insecure bool) error {
 	return nil
 }
 
-// Origin is the scheme and host of a stored endpoint: what the API shows an operator, which names
-// the receiver and carries nothing a query string or a path could hold.
-func Origin(c vault.Credential) (string, error) {
-	raw, err := c.Field(FieldEndpoint)
+// Config is a stored sink entry that passed Read: an endpoint the rule accepts and a token.
+type Config struct {
+	Endpoint string
+	Token    string
+}
+
+// Origin is the scheme and host of the endpoint: what the API shows an operator, which names the
+// receiver and carries nothing a query string or a path could hold.
+func (c Config) Origin() string {
+	// Read has parsed this endpoint already, as an absolute URL with a host.
+	u, _ := url.Parse(c.Endpoint)
+	return u.Scheme + "://" + u.Host
+}
+
+// Read is the one rule for whether a stored entry is a sink's configuration, and the worker's
+// rule: both fields present, and the endpoint held to checkEndpoint under insecure
+// (LAWANG_INSECURE_SINKS). Sinks.Sink builds a sink from nothing Read refused, and GET /v1/sink
+// answers 200 for nothing Read refused, so the operator and the worker cannot disagree about an
+// entry under the same switch. A refusal is ErrInvalid, naming the field and never the value.
+func Read(c vault.Credential, insecure bool) (Config, error) {
+	endpoint, err := c.Field(FieldEndpoint)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrInvalid, err)
+		return Config{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return "", fmt.Errorf("%w: the stored %s is not a URL", ErrInvalid, FieldEndpoint)
+	token, err := c.Field(FieldToken)
+	if err != nil {
+		return Config{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	return u.Scheme + "://" + u.Host, nil
+	if err := checkEndpoint(endpoint, insecure); err != nil {
+		return Config{}, err
+	}
+	return Config{Endpoint: endpoint, Token: token}, nil
 }
 
 // Options configure Sinks.
@@ -221,16 +241,11 @@ func (s *Sinks) entry(ctx context.Context, t tenancy.ID) (endpoint, token string
 	case err != nil:
 		return "", "", err
 	}
-	if endpoint, err = c.Field(FieldEndpoint); err != nil {
-		return "", "", fmt.Errorf("%w: %w", ErrInvalid, err)
-	}
-	if token, err = c.Field(FieldToken); err != nil {
-		return "", "", fmt.Errorf("%w: %w", ErrInvalid, err)
-	}
-	if err := checkEndpoint(endpoint, s.insecure); err != nil {
+	cfg, err := Read(c, s.insecure)
+	if err != nil {
 		return "", "", err
 	}
-	return endpoint, token, nil
+	return cfg.Endpoint, cfg.Token, nil
 }
 
 // drop forgets t's sink and closes its idle connections.

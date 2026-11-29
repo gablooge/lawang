@@ -198,29 +198,59 @@ func TestPutSinkRefusesWhatCannotBeASink(t *testing.T) {
 }
 
 // TestASinkEntryThatIsNotASinksIsAConflict. PUT never stores one, so an entry under the sink's
-// key without an endpoint was written by something else: the request is fine and the stored state
-// is not, which is a 409 naming no value, and putting the sink again replaces it.
+// key that the worker would refuse was written by something else, or stored under
+// LAWANG_INSECURE_SINKS before it was turned off: the request is fine and the stored state is not,
+// which is a 409 naming no value, and putting the sink again replaces it. Each case is an entry the
+// worker halts the tenant on (tenantsink.Read), so GET never shows it as a working sink.
 func TestASinkEntryThatIsNotASinksIsAConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fields map[string]string
+	}{
+		{"a token and no endpoint", map[string]string{tenantsink.FieldToken: sinkTokenMarker}},
+		{"an endpoint and no token", map[string]string{tenantsink.FieldEndpoint: "https://receiver.example.test/?key=" + sinkKeyMarker}},
+		{"an ftp endpoint", map[string]string{tenantsink.FieldEndpoint: "ftp://receiver.example.test/" + sinkKeyMarker, tenantsink.FieldToken: sinkTokenMarker}},
+		{"an endpoint with user information", map[string]string{tenantsink.FieldEndpoint: "https://u:" + sinkKeyMarker + "@receiver.example.test/", tenantsink.FieldToken: sinkTokenMarker}},
+		{"plain http, with serve's switch off", map[string]string{tenantsink.FieldEndpoint: "http://stub-sink:8080/records?key=" + sinkKeyMarker, tenantsink.FieldToken: sinkTokenMarker}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t)
+			tok := e.issue(tenantA)
+			c, err := vault.NewCredential(tc.fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.v.Store(e.ctx, tenantA, provider.SinkKey, c); err != nil {
+				t.Fatal(err)
+			}
+			r := e.do(tok, http.MethodGet, "/v1/sink", nil)
+			e.want(r, http.StatusConflict, "GET a stored entry that is not a sink's")
+			if got := r.errorText(t); got != operator.ErrStoredSinkInvalid.Error() {
+				t.Errorf("the conflict says %q, want %q", got, operator.ErrStoredSinkInvalid)
+			}
+			for _, m := range []string{sinkTokenMarker, sinkKeyMarker} {
+				if strings.Contains(string(r.body), m) {
+					t.Errorf("the conflict repeats a stored value: %s", r.body)
+				}
+			}
+			e.want(e.do(tok, http.MethodPut, "/v1/sink", operator.SinkRequest{Endpoint: "https://r.example.test", Token: "t"}),
+				http.StatusOK, "PUT over it")
+			e.want(e.do(tok, http.MethodGet, "/v1/sink", nil), http.StatusOK, "GET after the PUT")
+		})
+	}
+
+	// The control for the last case: the same plain http entry, read by a serve that runs with
+	// the switch on, is a working sink, as it is to a worker with the switch on.
 	e := setup(t)
 	tok := e.issue(tenantA)
-	c, err := vault.NewCredential(map[string]string{tenantsink.FieldToken: sinkTokenMarker})
+	c, err := vault.NewCredential(map[string]string{tenantsink.FieldEndpoint: "http://stub-sink:8080/records", tenantsink.FieldToken: "t"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := e.v.Store(e.ctx, tenantA, provider.SinkKey, c); err != nil {
 		t.Fatal(err)
 	}
-	r := e.do(tok, http.MethodGet, "/v1/sink", nil)
-	e.want(r, http.StatusConflict, "GET a stored entry that is not a sink's")
-	if got := r.errorText(t); got != operator.ErrStoredSinkInvalid.Error() {
-		t.Errorf("the conflict says %q, want %q", got, operator.ErrStoredSinkInvalid)
-	}
-	if strings.Contains(string(r.body), sinkTokenMarker) {
-		t.Errorf("the conflict repeats the stored token: %s", r.body)
-	}
-	e.want(e.do(tok, http.MethodPut, "/v1/sink", operator.SinkRequest{Endpoint: "https://r.example.test", Token: "t"}),
-		http.StatusOK, "PUT over it")
-	e.want(e.do(tok, http.MethodGet, "/v1/sink", nil), http.StatusOK, "GET after the PUT")
+	e.want(e.doOn(e.insecureSinkHandler(), tok, http.MethodGet, "/v1/sink", nil), http.StatusOK, "GET plain http with the switch on")
 }
 
 // TestPutSinkAnswers503WhenTheVaultDoesNot. An unreachable vault is waited out, not fixed by the

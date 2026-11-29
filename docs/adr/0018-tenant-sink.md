@@ -39,7 +39,7 @@ its credential, and deleting its connection would revoke the sink.
 | Method and path | What it does |
 |---|---|
 | `PUT /v1/sink` `{"endpoint": ..., "token": ...}` | checks both, stores them, 200 with `{"kind":"http","origin":...}`; a second PUT replaces the sink |
-| `GET /v1/sink` | 200 with the kind and the endpoint's origin (scheme and host), 404, or 409 when what is stored under the key is not a sink's |
+| `GET /v1/sink` | 200 with the kind and the endpoint's origin (scheme and host), 404, or 409 when what is stored under the key is not a sink's by the worker's rule (`tenantsink.Read`, under serve's switch) |
 | `DELETE /v1/sink` | revokes the entry, 200, or 404 |
 
 The three operations are in the API's spec, `docs/api/openapi.yaml`, with walkthrough steps in
@@ -60,6 +60,12 @@ sink from `LAWANG_SINK_ENDPOINT` and `LAWANG_SINK_TOKEN`, never from an argument
 `connect`'s client: plain http to a loopback address only, and no redirect followed.
 
 ### 3. The worker reads the entry on every delivery and keeps one sink per tenant
+
+`tenantsink.Read` is the one rule for whether a stored entry is a sink's configuration (both
+fields, and the endpoint rule under the switch). The worker builds a sink from nothing it refuses,
+and `GET /v1/sink` answers 200 for nothing it refuses, so an operator is never shown a working
+sink for a tenant the worker halts (round 3 of the review of #85, where GET judged the endpoint's
+host alone and answered 200 for three entries the worker refused).
 
 `internal/tenantsink.Sinks` is the worker's `worker.Sinks`. Each call fetches the tenant's entry
 (one tenant-bound primary-key read and one AES-GCM open per delivery), so a change through the API

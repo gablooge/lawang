@@ -185,9 +185,12 @@ func TestOriginNamesTheReceiverAndNothingElse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := tenantsink.Origin(c)
-	if err != nil || got != "https://receiver.example.test:8443" {
-		t.Errorf("Origin = %q, %v, want https://receiver.example.test:8443", got, err)
+	cfg, err := tenantsink.Read(c, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Origin(); got != "https://receiver.example.test:8443" {
+		t.Errorf("Origin = %q, want https://receiver.example.test:8443", got)
 	}
 }
 

@@ -49,7 +49,7 @@ func (a *API) putSink(ctx context.Context, t tenancy.ID, r *http.Request) (int, 
 	if err := a.vault.Store(ctx, t, provider.SinkKey, c); err != nil {
 		return 0, nil, fmt.Errorf("api: store the sink: %w", err)
 	}
-	return a.sinkBody(c)
+	return sinkBody(tenantsink.Config{Endpoint: req.Endpoint, Token: req.Token})
 }
 
 func (a *API) getSink(ctx context.Context, t tenancy.ID, _ *http.Request) (int, any, error) {
@@ -60,12 +60,15 @@ func (a *API) getSink(ctx context.Context, t tenancy.ID, _ *http.Request) (int, 
 	if err != nil {
 		return 0, nil, fmt.Errorf("api: read the sink: %w", err)
 	}
-	if _, err := tenantsink.Origin(c); err != nil {
-		// Not the caller's mistake: the entry was written by something other than PUT, which
-		// checks what it stores.
+	// The worker's own rule, under this deployment's switch: an entry it would refuse to deliver
+	// to is never shown as a working sink. Not the caller's mistake: PUT checks what it stores by
+	// the same rule, so the entry was written by something else, or under LAWANG_INSECURE_SINKS
+	// before it was turned off.
+	cfg, err := tenantsink.Read(c, a.insecureSinks)
+	if err != nil {
 		return 0, nil, ErrStoredSinkInvalid
 	}
-	return a.sinkBody(c)
+	return sinkBody(cfg)
 }
 
 // deleteSink removes the tenant's sink. Its rows then halt in the drain, as a tenant with no sink's
@@ -83,10 +86,6 @@ func (a *API) deleteSink(ctx context.Context, t tenancy.ID, _ *http.Request) (in
 	}{Deleted: "sink"}, nil
 }
 
-func (a *API) sinkBody(c vault.Credential) (int, any, error) {
-	origin, err := tenantsink.Origin(c)
-	if err != nil {
-		return 0, nil, err
-	}
-	return http.StatusOK, Sink{Kind: tenantsink.Kind, Origin: origin}, nil
+func sinkBody(cfg tenantsink.Config) (int, any, error) {
+	return http.StatusOK, Sink{Kind: tenantsink.Kind, Origin: cfg.Origin()}, nil
 }
