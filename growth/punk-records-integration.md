@@ -193,10 +193,11 @@ It does **not** mean the person loses the content. It cannot:
   every machine of theirs and pushed to their remote, and the receiver never sees it and never
   removes it. Nobody has to be trying to keep anything.
 - A person who stops syncing, or who works offline, keeps the last copy.
-- With default settings, the old objects stay in the person's bare clone for at least two weeks
-  after git next runs garbage collection (`gc.pruneExpire`), and automatic garbage collection runs
-  only when the repository passes its thresholds (`gc.auto`). Until then anyone can read them with
-  plain `git`.
+- Old git objects can stay readable in the person's bare clone for a while after a revocation.
+  Anyone can read them with plain `git` until garbage collection removes them. How long that takes
+  depends on git's settings (`gc.pruneExpire` and the `gc.auto` thresholds) and on when garbage
+  collection runs, and packed objects are handled differently from loose ones (`git help gc`,
+  `git help prune`). Nothing Lawang or the receiver does controls it.
 - A git host may keep unreachable commits for some time and may show them by hash.
 - Any person can copy a file. Punk Records is built to put copies on disks.
 
@@ -296,23 +297,28 @@ and which a terminal may show reordered.
 
 ### Supersede, moves and deletes
 
-- **A new version** has the same `external_id` and the same scope, so it lands on the same path and
-  replaces the file. The receiver checks that `supersedes` names the record it holds for that
-  entity. One `id` arriving again with different content is refused, as the strict stub does
-  (architecture 7).
+Every operation below acts on the entity's whole set of files: `<e>.md` and, for an entity split
+under "The 1 MB limit", every `<e>.partN.md`. The receiver's index keeps the part count for each
+entity, so it knows which files to remove.
+
+- **A new version** has the same `external_id` and the same scope, so it lands on the same paths.
+  The receiver writes the new version's parts and removes every part number the old version had
+  beyond them, so no part of the old text stays searchable. The receiver checks that `supersedes`
+  names the record it holds for that entity. One `id` arriving again with different content is
+  refused, as the strict stub does (architecture 7).
 - **A move** is a new record in another scope that supersedes the old one (ADR 4, decision 7). The
-  receiver removes the file from the old scope's directory, in every store that had it, and
-  writes it under the new scope, for the new scope's members. This is why the receiver keeps an
-  index from (tenant, `external_id`) to the scope it was last in. v0.1 can produce moves (a
-  ClickUp task moved to another list).
-- **A delete** (`op: "delete"`, not sent by v0.1, defined in v1) removes the entity's file from
-  every store. With publishing without history (P2) it is gone from `HEAD` at the next publish, which
-  is what ADR 4 asks ("removes or hides every stored version") of the receiver's own stores. Copies
-  that subscribers fetched before the delete follow the weaker promise of section 2: old objects
-  stay on disk until garbage collection, a person who stopped syncing keeps the file, and what an
-  agent saved elsewhere stays. A receiver that kept git history
-  could not honour a delete, and then it must refuse every tombstone with a `rejected` entry so
-  that each one becomes a visible dead letter.
+  receiver removes all of the entity's parts from the old scope's directory, in every store that had
+  them, and writes the entity under the new scope, for the new scope's members. This is why the
+  receiver keeps an index from (tenant, `external_id`) to the scope it was last in. v0.1 can produce
+  moves (a ClickUp task moved to another list).
+- **A delete** (`op: "delete"`, not sent by v0.1, defined in v1) removes all of the entity's parts
+  from every store. With publishing without history (P2) it is gone from `HEAD` at the next publish,
+  which is what ADR 4 asks ("removes or hides every stored version") of the receiver's own stores.
+  Copies that subscribers fetched before the delete follow the weaker promise of section 2: old
+  objects stay on disk until garbage collection, a person who stopped syncing keeps the file, and
+  what an agent saved elsewhere stays. A receiver that kept git history could not honour a delete,
+  and then it must refuse every tombstone with a `rejected` entry so that each one becomes a visible
+  dead letter.
 
 ### Masked PII and secrets
 
@@ -330,16 +336,16 @@ and which a terminal may show reordered.
 
 Punk Records skips files over `MAX_BYTES = 1_000_000` bytes (`discover.py`, line 79). For a
 subscription the skip is silent: `Team.files` leaves the file out (`team.py`, `files`). A record's
-`text` may hold 1,048,576 code points (ADR 4), which is up to about 4 MB of UTF-8, so one record
-can be too large even as its own file. The receiver must never let a file be skipped without a
-trace. Proposed: split a rendered entity into `<e>.md`, `<e>.part2.md` and so on, each under
-1,000,000 bytes, with the header repeated. Cut at a line boundary where possible. When a single
-line is longer than the room left in a part, cut inside the line. Every cut falls on a UTF-8 code
-point boundary, never inside a character, because `Team.read` decodes with `"replace"` (`team.py`,
-`read`) and a split character would turn into U+FFFD in both parts. Search is per line, so a match
-that crosses a cut inside a line is missed. That loss is limited to lines over about 1 MB, and the
-receiver's documentation should say so. The alternative, refusing the record with a `rejected`
-code, is simpler and drops a legitimate record, so it is the second choice.
+`text` may hold 1,048,576 code points (ADR 4), which is up to about 4 MB of UTF-8, so one record can
+be too large even as its own file. The receiver must never let a file be skipped without a trace.
+Proposed: split a rendered entity into `<e>.md`, `<e>.part2.md` and so on, each under 1,000,000
+bytes, with the header repeated. Cut at a line boundary where possible. Only a single line longer
+than the part limit itself (1,000,000 bytes less the header) is cut inside the line. Every cut falls
+on a UTF-8 code point boundary, never inside a character, because `Team.read` decodes with
+`"replace"` (`team.py`, `read`) and a split character would turn into U+FFFD in both parts. Search
+is per line, so a match that crosses a cut inside a line is missed. That loss is limited to lines
+over about 1 MB, and the receiver's documentation should say so. The alternative, refusing the
+record with a `rejected` code, is simpler and drops a legitimate record, so it is the second choice.
 
 ### How an agent finds a record
 
