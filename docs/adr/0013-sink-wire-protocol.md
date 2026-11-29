@@ -1,6 +1,7 @@
 # 13. The `http` sink's wire protocol: a version in the request, and a strict 2xx answer
 
 Status: accepted, 2026-10-03. Decided by the maintainer on [issue #9](https://github.com/gablooge/lawang/issues/9), built in #53 (B09).
+Amended 2026-11-29 by the maintainer: the request carries records and nothing else, see the section of that name ([issue #36](https://github.com/gablooge/lawang/issues/36)).
 
 ## Context
 
@@ -151,11 +152,38 @@ dead-lettered silently. The loss was per-tenant and decided by the shape of one 
 credential, which is the asymmetry this project exists not to have. Both statuses now halt by
 the default above, so the question of where the line falls for them no longer arises.
 
+## The request carries records and nothing else
+
+Added 2026-11-29, before the protocol freezes with v0.1.0.
+
+**Within v1 the request object has exactly two members, `v` and `records`, and Lawang never adds
+a third.** Anything that is not a record, and membership above all (the grants and revocations of
+access sync, [issue #36](https://github.com/gablooge/lawang/issues/36), B24), travels as a message
+that a v1 receiver cannot mistake for this one: a request to an endpoint of its own, or a request
+whose `v` is not 1, which a v1 receiver refuses with 426. Which of the two is decided with #36.
+
+The reason is the gap this protocol leaves on purpose in the other direction. A receiver must
+refuse a `v` it does not know, but nothing tells it to refuse a member it does not know, and an
+ordinary JSON decoder ignores one. If memberships rode in this object as a new member, every
+receiver written against v1 would answer 2xx to a request whose revocations it never read, and
+Lawang would mark them delivered. A removed person would keep access with no error anywhere,
+which is the failure this project exists to prevent.
+
+So a receiver may rely on it: a v1 request holds records and nothing else. A receiver may also
+refuse a v1 request that carries any other member (400, which halts); Lawang never sends one.
+
+It costs nothing today: the sink already sends exactly these two members. It was found while
+working out a receiver that writes Punk Records stores (`growth/punk-records-integration.md`,
+[issue #69](https://github.com/gablooge/lawang/issues/69)), the first design that needed both
+records and memberships from the same receiver.
+
 ## Consequences
 
 - `docs/architecture.md` section 7 holds the frozen shape, and section 11 the three bands.
 - A receiver author has two obligations in one sentence each: answer an empty body or a body with
   `rejected` holding a list, and refuse a version with 426.
+- A receiver author may rely on one more thing: a v1 request holds `v` and `records` and nothing
+  else. Memberships will arrive as a separate message (#36).
 - **A receiver that refuses records with a bare 4xx stalls.** That is the cost of the inverted
   default, and it is deliberate: it is a tenant's deliveries stopping with a halt an operator is
   alerted to, in place of a tenant's records disappearing. The way to refuse a record is 2xx
