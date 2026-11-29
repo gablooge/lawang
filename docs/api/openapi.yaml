@@ -1,0 +1,561 @@
+openapi: 3.1.0
+info:
+  title: Lawang operator API
+  version: v1
+  summary: Connect a tenant's SaaS providers to Lawang, and see what this deployment serves.
+  description: |
+    The `/v1` operator API of `lawang serve`, as `internal/operator` implements it. The design is
+    [ADR 17](https://github.com/gablooge/lawang/blob/main/docs/adr/0017-operator-api.md); the
+    reference with `curl` examples is [docs/api/README.md](https://github.com/gablooge/lawang/blob/main/docs/api/README.md).
+    Lawang is pre-alpha and this API may still change before v0.1.0.
+
+    **Who is asking.** Every request carries an operator credential as a bearer token, issued by
+    `lawang operator issue <tenant>`. The tenant of the request is the one the token was issued
+    to, and nothing else: no path, query or body names a tenant, and a body that tries is refused
+    as an unknown field. A request with no credential, two `Authorization` headers, another scheme,
+    a malformed token or one nobody holds gets one answer, 401 with a `Bearer` challenge, before
+    anything else about it is read.
+
+    **What never comes back.** A provider credential goes in through a completion and is never in
+    any answer. A webhook's signing secret is never in any answer either.
+
+    **Errors.** Every error is `{"error": "..."}` (the `Error` schema). A refusal the caller can act
+    on (400, 401, 404, 409, and the 503 for an unconfigured deployment) carries a message that
+    names a field and never a value. A provider outage (502) and anything unexpected (500) carry a
+    fixed message, and the cause is in the server's log. A request that ran out of time, or a vault
+    that did not answer, is a 503 with a fixed message.
+
+    **Every other path under `/v1`**, and `/v1` itself, is answered 404 `api: no such endpoint`
+    after the credential is checked, so an unauthenticated caller learns nothing about which paths
+    exist. So is a method a path does not take: there is no 405 here.
+
+    Every answer is `application/json` with `Cache-Control: no-store`. A request body is at most
+    256 KiB, and is decoded strictly: exactly one JSON object, no unknown field, nothing after it.
+    One request is bounded at 25 seconds by default.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: http://localhost:8080
+    description: A local `lawang serve` on its default listen address.
+security:
+  - operatorToken: []
+tags:
+  - name: deployment
+    description: The credential, and what this deployment serves.
+  - name: connections
+    description: The lifecycle of a tenant's connection to one provider.
+paths:
+  /v1/health:
+    get:
+      operationId: health
+      tags: [deployment]
+      summary: Check the credential, and see whose it is
+      description: Answers once the database has resolved the credential to its tenant.
+      responses:
+        '200':
+          description: The API is up and the credential is good.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: ok
+                tenant: acme
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/providers:
+    get:
+      operationId: listProviders
+      tags: [deployment]
+      summary: List the providers this deployment serves
+      description: |
+        Every provider registered in this deployment, by key, with the capabilities it has. A
+        capability is an optional interface of `internal/provider`, discovered the way the rest of
+        the program discovers it.
+      responses:
+        '200':
+          description: The providers, ordered by key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderList'
+              example:
+                providers:
+                  - key: clickup
+                    capabilities: [webhook, registrar]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/providers/{provider}:
+    parameters:
+      - $ref: '#/components/parameters/Provider'
+    get:
+      operationId: getProvider
+      tags: [deployment]
+      summary: Read one provider and its capabilities
+      responses:
+        '200':
+          description: The provider.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderInfo'
+              example:
+                key: clickup
+                capabilities: [webhook, registrar]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/connections:
+    get:
+      operationId: listConnections
+      tags: [connections]
+      summary: List the tenant's connections
+      description: |
+        Every connection of the tenant, ordered by provider key, at most 100. **A listing carries
+        no subscriptions**: `subscriptions` is always an empty array here, whatever the connection
+        has registered. Read one connection to see them.
+      responses:
+        '200':
+          description: The connections.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectionList'
+              example:
+                connections:
+                  - provider: clickup
+                    state: active
+                    created_at: '2026-11-29T09:00:00.412337Z'
+                    updated_at: '2026-11-29T09:00:02.090183Z'
+                    subscriptions: []
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: createConnection
+      tags: [connections]
+      summary: Create a pending connection
+      description: |
+        Creates the tenant's connection to a provider, in the `pending` state, waiting for a
+        credential. A connection that exists already is returned as it stands, in whatever state it
+        is in, with 200 instead of 201, so creating again is safe.
+
+        A provider this deployment does not serve is a 404. **So, today, is a body with no
+        `provider`** (it is read as the empty key, which no provider has), where ADR 17 says a
+        missing field is a 400. That is a known defect, tracked in
+        [#84](https://github.com/gablooge/lawang/issues/84), and it will become a 400; until then,
+        treat a 400 and a 404 from this operation alike.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRequest'
+            example:
+              provider: clickup
+      responses:
+        '200':
+          description: The connection existed already, and is returned unchanged.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Connection'
+        '201':
+          description: The connection was created, pending.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Connection'
+              example:
+                provider: clickup
+                state: pending
+                created_at: '2026-11-29T09:00:00.412337Z'
+                updated_at: '2026-11-29T09:00:00.412337Z'
+                subscriptions: []
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/connections/{provider}:
+    parameters:
+      - $ref: '#/components/parameters/Provider'
+    get:
+      operationId: getConnection
+      tags: [connections]
+      summary: Read one connection with its subscriptions
+      description: |
+        Another tenant's connection is invisible under row-level security, and is the same 404 as
+        one that does not exist.
+      responses:
+        '200':
+          description: The connection, with every subscription it has registered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Connection'
+              example:
+                provider: clickup
+                state: active
+                created_at: '2026-11-29T09:00:00.412337Z'
+                updated_at: '2026-11-29T09:00:02.090183Z'
+                subscriptions:
+                  - id: 01JDQ6B3Z8V4K2M9N5P7R1S3T6
+                    resource: '9012345'
+                    external: 4b6c0a2e-1f3d-4e5a-9b8c-7d6e5f4a3b2c
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: deleteConnection
+      tags: [connections]
+      summary: Delete a connection
+      description: |
+        Deregisters every subscription at the provider, deleting each row only after its webhook,
+        then revokes the credential and deletes the connection. A pending connection has nothing
+        registered and is deleted without a call to the provider.
+
+        **A deregistration the provider refuses stops the deletion there**, with everything not yet
+        removed left in place, the credential included, so the same request can be repeated: 400
+        when the provider refused the stored credential (complete the connection again with one
+        that works, then delete), 502 when the provider did not answer as it should.
+      responses:
+        '200':
+          description: The connection is gone, and nothing is registered for it at the provider.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Deleted'
+              example:
+                deleted: clickup
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/connections/{provider}/complete:
+    parameters:
+      - $ref: '#/components/parameters/Provider'
+    post:
+      operationId: completeConnection
+      tags: [connections]
+      summary: Complete a connection with the provider credential
+      description: |
+        Stores the credential in the vault, runs the provider's registrar (for ClickUp, one webhook
+        per workspace the token can see), writes the subscriptions and marks the connection
+        `active`. The connection must have been created first.
+
+        **Completing again is a re-registration**: the registrar updates what exists in place, the
+        subscription rows and their ids stay what they were, and nothing is duplicated. A workspace
+        the credential can no longer see is deregistered at the provider and its row deleted.
+
+        **A completion that fails before its rows are all written is undone**: every webhook it
+        created is deregistered, and the credential stored before is put back, so a token the
+        provider refuses (400) never replaces one that works. If part of the undo could not be
+        done, the error says so.
+
+        409 means what the provider issued cannot be stored next to what the tenant already has (a
+        subscription another row records); somebody has to look at it, and repeating the request
+        does not help. 503 is a deployment that cannot register at all (no `LAWANG_PUBLIC_BASE_URL`)
+        or a request that ran out of time.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteRequest'
+            example:
+              credential:
+                token: pk_0000000_EXAMPLEEXAMPLEEXAMPLE
+      responses:
+        '200':
+          description: The connection is active, with the subscriptions now registered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Connection'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    operatorToken:
+      type: http
+      scheme: bearer
+      bearerFormat: lwo_ followed by 43 characters of unpadded URL-safe base64 (47 in all)
+      description: |
+        An operator credential from `lawang operator issue <tenant>`, printed once. The database
+        keeps only its SHA-256. It decides the tenant of every request. Send it in exactly one
+        `Authorization: Bearer ...` header; the scheme word is case insensitive.
+  parameters:
+    Provider:
+      name: provider
+      in: path
+      required: true
+      description: |
+        A provider key. A value that is not one, or one this deployment does not serve, is a 404.
+      schema:
+        $ref: '#/components/schemas/ProviderKey'
+  responses:
+    BadRequest:
+      description: |
+        A body or a credential the caller has to fix: a body that is not exactly one JSON object
+        with only the fields the endpoint takes (the message is then always the same, because the
+        decoder's own would quote the body), a credential field that is empty or has whitespace at
+        either end, or a credential the provider refused.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: 'provider: the credential was refused: clickup: the API call failed: the token was refused (status 401)'
+    Unauthorized:
+      description: |
+        No operator credential, more than one, another scheme, a malformed token or one nobody
+        holds. The message is the same for all of them.
+      headers:
+        WWW-Authenticate:
+          description: Always `Bearer realm="lawang"`.
+          required: true
+          schema:
+            type: string
+            const: Bearer realm="lawang"
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: 'api: an operator credential is required'
+    NotFound:
+      description: |
+        A provider this deployment does not serve, a connection the tenant does not have, or a path
+        under `/v1` that is no endpoint.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: 'api: no connection to this provider'
+    Conflict:
+      description: |
+        What the provider issued does not fit what the tenant already has. Not a retry and not an
+        outage: a registration somebody has to look at.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: 'hub: subscription conflict: another subscription of this tenant and provider already carries this registration id'
+    BadGateway:
+      description: The provider's API did not complete the call. The cause is in the server's log.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: 'api: the provider did not complete the request'
+    Unavailable:
+      description: |
+        The deployment is not configured to register webhooks (the message then says so), or the
+        request did not finish in time, or the vault did not answer.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: the request did not finish in time, or the vault did not answer
+    InternalError:
+      description: Anything unexpected. The cause is in the server's log.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: internal error
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          minLength: 1
+    TenantID:
+      description: A tenant id, 1 to 64 characters of A-Z, a-z, 0-9, underscore and hyphen.
+      type: string
+      pattern: '^[A-Za-z0-9_-]{1,64}$'
+    ProviderKey:
+      description: |
+        A provider key: a lowercase letter, then lowercase letters, digits and underscores, at most
+        32 characters.
+      type: string
+      pattern: '^[a-z][a-z0-9_]{0,31}$'
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status, tenant]
+      properties:
+        status:
+          type: string
+          const: ok
+        tenant:
+          $ref: '#/components/schemas/TenantID'
+    Capability:
+      description: |
+        `webhook`: it receives deliveries at `/ingress/{provider}`. `signs_public_url`: its
+        signature covers the public URL, so `LAWANG_PUBLIC_BASE_URL` must be set. `registrar`: it
+        registers its own webhooks when a connection is completed. `degrader`: it can build a
+        delivery's records from the webhook body alone when the provider's API cannot be reached.
+      type: string
+      enum: [webhook, signs_public_url, registrar, degrader]
+    ProviderInfo:
+      type: object
+      additionalProperties: false
+      required: [key, capabilities]
+      properties:
+        key:
+          $ref: '#/components/schemas/ProviderKey'
+        capabilities:
+          description: In the order webhook, signs_public_url, registrar, degrader.
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Capability'
+    ProviderList:
+      type: object
+      additionalProperties: false
+      required: [providers]
+      properties:
+        providers:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProviderInfo'
+    Subscription:
+      description: One webhook registration of a connection. It never carries the webhook's secret.
+      type: object
+      additionalProperties: false
+      required: [id, resource]
+      properties:
+        id:
+          description: Lawang's id for the subscription, a ULID. It is always minted by Lawang.
+          type: string
+          pattern: '^[0-9A-HJKMNP-TV-Z]{26}$'
+        resource:
+          description: What the subscription covers at the provider (for ClickUp, the workspace id).
+          type: string
+          minLength: 1
+        workspace:
+          description: The workspace id a delivery carries, absent for a provider that sends none.
+          type: string
+          minLength: 1
+        external:
+          description: The provider's id for the registration (for ClickUp, the webhook id).
+          type: string
+          minLength: 1
+    Connection:
+      type: object
+      additionalProperties: false
+      required: [provider, state, created_at, updated_at, subscriptions]
+      properties:
+        provider:
+          $ref: '#/components/schemas/ProviderKey'
+        state:
+          description: '`pending` until a completion succeeds, then `active`.'
+          type: string
+          enum: [pending, active]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        subscriptions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Subscription'
+    ConnectionList:
+      type: object
+      additionalProperties: false
+      required: [connections]
+      properties:
+        connections:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/Connection'
+    CreateRequest:
+      type: object
+      additionalProperties: false
+      required: [provider]
+      properties:
+        provider:
+          $ref: '#/components/schemas/ProviderKey'
+    CompleteRequest:
+      type: object
+      additionalProperties: false
+      required: [credential]
+      properties:
+        credential:
+          description: |
+            The provider credential's named fields, at most 16, each value at most 8 KiB, none
+            empty and none with whitespace at either end. ClickUp takes `token`, a personal API
+            token. Stored in the vault and never returned.
+          type: object
+          minProperties: 1
+          maxProperties: 16
+          additionalProperties:
+            type: string
+            minLength: 1
+    Deleted:
+      type: object
+      additionalProperties: false
+      required: [deleted]
+      properties:
+        deleted:
+          $ref: '#/components/schemas/ProviderKey'

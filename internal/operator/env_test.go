@@ -170,7 +170,7 @@ func (stubHub) Accept(context.Context, provider.Entry, provider.Request) (ingres
 }
 
 type env struct {
-	t       *testing.T
+	t       testing.TB
 	ctx     context.Context
 	db      *store.DB
 	tdb     testdb.Database
@@ -184,6 +184,22 @@ type env struct {
 // setup gives a test its own migrated database, as the application role, a local vault, the
 // registrar double and the handler serve builds around the API's routes.
 func setup(t *testing.T) *env {
+	t.Helper()
+	e := openEnv(t)
+	r := newRegistrar("ws1", "ws2")
+	r.v = e.v
+	pr, err := provider.NewRegistry(r, fake.New(plainKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.reg, e.pr = r, pr
+	e.handler = e.handlerWith(e.v)
+	return e
+}
+
+// openEnv is the part of an env every test shares: its own migrated database, as the application
+// role, and a local vault. The providers and the handler are the caller's.
+func openEnv(t *testing.T) *env {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
@@ -200,15 +216,7 @@ func setup(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := newRegistrar("ws1", "ws2")
-	r.v = v
-	pr, err := provider.NewRegistry(r, fake.New(plainKey))
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := &env{t: t, ctx: ctx, db: db, tdb: tdb, v: v, reg: r, pr: pr, logs: &bytes.Buffer{}}
-	e.handler = e.handlerWith(v)
-	return e
+	return &env{t: t, ctx: ctx, db: db, tdb: tdb, v: v, logs: &bytes.Buffer{}}
 }
 
 // handlerWith is the handler serve builds around an API whose vault is v.
@@ -262,14 +270,14 @@ type response struct {
 	body   []byte
 }
 
-func (r response) decode(t *testing.T, v any) {
+func (r response) decode(t testing.TB, v any) {
 	t.Helper()
 	if err := json.Unmarshal(r.body, v); err != nil {
 		t.Fatalf("the answer is not JSON (%v): %s", err, r.body)
 	}
 }
 
-func (r response) errorText(t *testing.T) string {
+func (r response) errorText(t testing.TB) string {
 	t.Helper()
 	var e struct {
 		Error string `json:"error"`
@@ -287,25 +295,39 @@ func (e *env) do(token, method, path string, body any) response {
 // doOn is do, served by h.
 func (e *env) doOn(h http.Handler, token, method, path string, body any) response {
 	e.t.Helper()
-	var rd io.Reader = http.NoBody
+	var raw []byte
 	switch b := body.(type) {
 	case nil:
 	case string:
-		rd = bytes.NewBufferString(b)
+		raw = []byte(b)
 	default:
-		raw, err := json.Marshal(b)
-		if err != nil {
+		var err error
+		if raw, err = json.Marshal(b); err != nil {
 			e.t.Fatal(err)
 		}
+	}
+	var rd io.Reader = http.NoBody
+	if body != nil {
 		rd = bytes.NewReader(raw)
 	}
 	req := httptest.NewRequestWithContext(e.ctx, method, "http://lawang.test"+path, rd)
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	return e.serve(h, req, raw)
+}
+
+// serve answers req with h and holds the answer to docs/api/openapi.yaml (openapi_test.go).
+// Every request a test of this package sends goes through here, the ones a test builds itself
+// included, so every answer any test sees is also a test of the spec. body is what req carries,
+// for the check that the spec takes the body of a request that succeeded.
+func (e *env) serve(h http.Handler, req *http.Request, body []byte) response {
+	e.t.Helper()
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	return response{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes()}
+	r := response{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes()}
+	checkAgainstSpec(e.t, req.Method, req.URL.RequestURI(), body, r)
+	return r
 }
 
 func (e *env) want(r response, status int, what string) {

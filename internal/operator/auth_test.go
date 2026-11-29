@@ -52,20 +52,19 @@ func TestEveryEndpointRefusesARequestWithoutAValidCredential(t *testing.T) {
 		{http.MethodGet, "/v1/"},
 		{http.MethodGet, "/v1/no/such/thing"},
 	}
+	body := []byte(`{"provider":"` + regKey + `"}`)
 	for name, values := range headers {
 		for _, ep := range endpoints {
-			req := httptest.NewRequestWithContext(e.ctx, ep.method, "http://lawang.test"+ep.path,
-				bytes.NewBufferString(`{"provider":"`+regKey+`"}`))
+			req := httptest.NewRequestWithContext(e.ctx, ep.method, "http://lawang.test"+ep.path, bytes.NewReader(body))
 			for _, v := range values {
 				req.Header.Add("Authorization", v)
 			}
-			rec := httptest.NewRecorder()
-			e.handler.ServeHTTP(rec, req)
-			if rec.Code != http.StatusUnauthorized {
-				t.Errorf("%s, %s %s: status %d, want 401", name, ep.method, ep.path, rec.Code)
+			rec := e.serve(e.handler, req, body)
+			if rec.status != http.StatusUnauthorized {
+				t.Errorf("%s, %s %s: status %d, want 401", name, ep.method, ep.path, rec.status)
 				continue
 			}
-			if !strings.HasPrefix(rec.Header().Get("WWW-Authenticate"), "Bearer") {
+			if !strings.HasPrefix(rec.header.Get("WWW-Authenticate"), "Bearer") {
 				t.Errorf("%s, %s %s: no WWW-Authenticate challenge", name, ep.method, ep.path)
 			}
 		}
@@ -94,10 +93,8 @@ func TestTheSchemeWordIsCaseInsensitive(t *testing.T) {
 	tok := e.issue(tenantA)
 	req := httptest.NewRequestWithContext(e.ctx, http.MethodGet, "http://lawang.test/v1/health", nil)
 	req.Header.Set("Authorization", "bearer "+tok)
-	rec := httptest.NewRecorder()
-	e.handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Errorf("status %d, want 200: RFC 7235 makes the scheme case insensitive", rec.Code)
+	if r := e.serve(e.handler, req, nil); r.status != http.StatusOK {
+		t.Errorf("status %d, want 200: RFC 7235 makes the scheme case insensitive", r.status)
 	}
 }
 
