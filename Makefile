@@ -6,7 +6,8 @@ LDFLAGS := -s -w -X github.com/gablooge/lawang/internal/appversion.Version=$(VER
 # sqlc runs from its pinned image, so nobody installs it and CI generates with the same version.
 SQLC := docker run --rm -v "$(CURDIR)":/src -w /src sqlc/sqlc:1.31.1
 
-.PHONY: check build test vet lint tidy sqlc sqlc-check tunnel acceptance-live
+.PHONY: check build test vet lint tidy sqlc sqlc-check tunnel acceptance-live \
+	image compose-env compose-up compose-down compose-smoke
 
 # What CI runs. An item in docs/backlog.md is not done until this is green.
 #
@@ -30,6 +31,31 @@ lint:
 # Fails if go.mod or go.sum would change, without changing them.
 tidy:
 	go mod tidy -diff
+
+# The container image, built the way "make build" builds the binary: CGO_ENABLED=0, the same
+# ldflags, and the same VERSION, passed in because the build context carries no .git.
+image:
+	docker build --build-arg VERSION=$(VERSION) -t lawang:dev .
+
+# The local stack (compose.yaml). compose-env writes .env with fresh passwords and a fresh vault
+# key the first time, and leaves an existing one alone, because the database volume was set up
+# with it. compose-up builds the image and waits until Postgres is healthy, the migrations have
+# run and serve is up. compose-down keeps the volume; "docker compose down --volumes" and
+# removing .env start over.
+compose-env:
+	@if [ -e .env ]; then echo "compose-env: keeping the existing .env"; else sh deploy/compose/gen-env.sh .env; fi
+
+compose-up: compose-env
+	LAWANG_VERSION=$(VERSION) docker compose up --build --detach --wait
+
+compose-down:
+	docker compose down
+
+# Builds and starts a throwaway copy of the stack under its own project name, ports and secrets,
+# checks what B27 promises of it, and removes it again, volume included. It does not touch the
+# stack compose-up runs. Like the live checks it is not part of check: it builds an image.
+compose-smoke:
+	sh deploy/compose/smoke.sh $(VERSION)
 
 # Regenerate the typed queries after changing a migration or a queries.sql file.
 sqlc:

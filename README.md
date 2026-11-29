@@ -49,7 +49,11 @@ clean, permission-stamped record delivered exactly once to your memory, search, 
 > by name rather than handed out. A deployment that already runs Nango can point at that instead,
 > and Microsoft Graph's client credentials have an implementation of their own. Production refuses
 > to start without a key. Nothing builds a vault in the binary yet: the command that connects a
-> provider is the next item. The design
+> provider is the next item. **A compose stack runs it locally with nothing but Docker**:
+> `make compose-up` generates the passwords and the vault key, builds the static image, and starts
+> Postgres (bootstrapped as the non-superuser role), the migrations, `serve` and a fake ClickUp
+> API. The worker joins it, and the M1 acceptance test runs against it, once the operator API can
+> configure a tenant's sink and credentials. The design
 > is written down in [docs/architecture.md](docs/architecture.md), the build order in
 > [docs/roadmap.md](docs/roadmap.md),
 > and day-to-day progress in [docs/backlog.md](docs/backlog.md). The first release, v0.1.0, is the

@@ -62,6 +62,42 @@ make build
 `lawang help` prints every environment variable the binary reads, with its default. The binary
 documents its own configuration, so you do not have to read the source to configure it.
 
+### The compose stack
+
+With Docker alone (no Go, no Postgres), [`compose.yaml`](compose.yaml) runs the service locally:
+
+```sh
+make compose-up      # first time: writes .env, then builds the image and starts the stack
+make compose-down    # stops it and keeps the database
+```
+
+| Service | What it is |
+|---|---|
+| `postgres` | Postgres 17, reachable only inside the stack. Its init hook runs the bootstrap and sets the `lawang` role's password from a secret, once, on an empty volume |
+| `migrate` | `lawang migrate`, once, as the non-superuser role `lawang` |
+| `serve` | the webhook edge and `/healthz`, on `127.0.0.1:8080` |
+| `fake-clickup` | ClickUp's API as the acceptance suite fakes it, from the ClickUp fixtures, reachable only inside the stack at `http://fake-clickup:8080` |
+| `worker` | behind `--profile worker` until the operator API (B14) gives each tenant a sink: the command still answers "not built yet" |
+
+- **Secrets.** `make compose-env` (which `compose-up` runs) writes `.env` with two database
+  passwords and a vault key, owner-only, and never overwrites it, because the database volume was
+  set up with those values. Git ignores `.env` and the image build never sees it. Compose refuses
+  to start without them, and nothing in `compose.yaml` has a default for any of them. To start
+  over, run `docker compose down --volumes` and delete `.env`.
+- **Production rules apply.** The stack runs with `LAWANG_ENV=production`, so it refuses what a
+  real deployment refuses. All Lawang services share the one `LAWANG_VAULT_KEY`: with a key
+  generated per process, serve and the worker could not read each other's credentials.
+- **Ports.** Only `serve` is published, on loopback. `LAWANG_COMPOSE_HTTP_PORT` moves it when
+  8080 is taken (the tunnel forwards to 8080). The database is not published at all, so it never
+  collides with a Postgres already on the machine; `docker compose exec postgres psql -U postgres
+  -d lawang` opens a shell on it.
+- **`make compose-smoke`** starts a throwaway copy under its own project name, ports, image tag
+  and secrets, checks the image (version, non-root user, static binary), the refusals, the
+  migrations, `/healthz` and the fake API, and removes it again. It is not part of `make check`,
+  because it builds an image.
+- **`make image`** builds `lawang:dev` alone: `docker run --rm lawang:dev version` prints the
+  same version `make build` stamps.
+
 ## The checks
 
 `make check` is what CI runs. An item is not done until it is green.
