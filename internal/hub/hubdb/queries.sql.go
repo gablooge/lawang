@@ -133,6 +133,87 @@ func (q *Queries) CandidatesByWorkspace(ctx context.Context, arg CandidatesByWor
 	return items, nil
 }
 
+const deleteSubscription = `-- name: DeleteSubscription :execrows
+DELETE FROM subscriptions
+ WHERE tenant_id = $1
+   AND id = $2
+`
+
+type DeleteSubscriptionParams struct {
+	TenantID string
+	ID       string
+}
+
+// Removes one subscription of the bound tenant, after its provider-side webhook has been
+// deregistered (provider.Registrar.Deregister says why that order). Bound to the tenant, as the
+// application role; another tenant's row is invisible and so is never deleted.
+func (q *Queries) DeleteSubscription(ctx context.Context, arg DeleteSubscriptionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteSubscription, arg.TenantID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const listSubscriptions = `-- name: ListSubscriptions :many
+SELECT id, tenant_id, provider, resource, workspace_id, external_id
+  FROM subscriptions
+ WHERE tenant_id = $1
+   AND provider = $2
+ ORDER BY resource
+ LIMIT $3
+`
+
+type ListSubscriptionsParams struct {
+	TenantID string
+	Provider string
+	MaxRows  int32
+}
+
+type ListSubscriptionsRow struct {
+	ID          string
+	TenantID    string
+	Provider    string
+	Resource    string
+	WorkspaceID string
+	ExternalID  string
+}
+
+// One tenant's subscriptions at one provider, for the operator API (B14): what a connection has
+// registered, what a re-registration updates in place, and what a deletion deregisters. Runs bound
+// to the tenant, as the application role, and the tenant_id predicate is there for the index
+// (UNIQUE (tenant_id, provider, resource) leads with both columns) as much as for isolation, which
+// row-level security already gives.
+//
+// It does NOT return the secret, for the reason UpsertSubscription gives: the two candidate
+// queries stay the only readers of that column.
+func (q *Queries) ListSubscriptions(ctx context.Context, arg ListSubscriptionsParams) ([]ListSubscriptionsRow, error) {
+	rows, err := q.db.Query(ctx, listSubscriptions, arg.TenantID, arg.Provider, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSubscriptionsRow
+	for rows.Next() {
+		var i ListSubscriptionsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.Provider,
+			&i.Resource,
+			&i.WorkspaceID,
+			&i.ExternalID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const upsertSubscription = `-- name: UpsertSubscription :one
 INSERT INTO subscriptions (id, tenant_id, provider, resource, workspace_id, external_id, secret)
 VALUES ($1, $2, $3, $4, $5, $6, $7)

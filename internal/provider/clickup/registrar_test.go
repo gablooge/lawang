@@ -1,0 +1,361 @@
+package clickup_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gablooge/lawang/internal/provider"
+	"github.com/gablooge/lawang/internal/provider/clickup"
+	"github.com/gablooge/lawang/internal/provider/clickup/clickuptest"
+	"github.com/gablooge/lawang/internal/tenancy"
+	"github.com/gablooge/lawang/internal/vault"
+)
+
+const (
+	regToken    = "pk_registrar_test_token"
+	regEndpoint = "https://lawang.example.com/ingress/clickup"
+)
+
+func credential(t *testing.T, fields map[string]string) vault.Credential {
+	t.Helper()
+	c, err := vault.NewCredential(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// newRegistrar returns a provider pointed at a fake ClickUp on which regToken sees teams, and the
+// fake. Its Tokens hands out regToken, which is what Deregister authenticates with.
+func newRegistrar(t *testing.T, endpoint string, teams ...string) (*clickup.Provider, *clickuptest.Server) {
+	t.Helper()
+	fake := clickuptest.New(regToken, teams...)
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	p, err := clickup.New(clickup.Options{Tokens: fixedToken(regToken), BaseURL: srv.URL, WebhookEndpoint: endpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, fake
+}
+
+func register(t *testing.T, p *clickup.Provider, existing []provider.Subscription) []provider.Subscription {
+	t.Helper()
+	subs, err := p.Register(context.Background(), testTenant, credential(t, map[string]string{"token": regToken}), existing)
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	return subs
+}
+
+// withoutSecrets is what hub.Subscriptions.List hands a registrar: the rows, with no secret.
+func withoutSecrets(subs []provider.Subscription) []provider.Subscription {
+	out := slices.Clone(subs)
+	for i := range out {
+		out[i].Secret = nil
+	}
+	return out
+}
+
+func TestRegisterCreatesOneWorkspaceWebhookPerTeam(t *testing.T) {
+	t.Parallel()
+	p, fake := newRegistrar(t, regEndpoint, "9001", "9002")
+	subs := register(t, p, nil)
+
+	hooks := fake.Webhooks()
+	if len(subs) != 2 || len(hooks) != 2 {
+		t.Fatalf("got %d subscriptions and %d webhooks, want one of each per team", len(subs), len(hooks))
+	}
+	for i, s := range subs {
+		h := hooks[i]
+		want, err := clickup.SubscriptionFor(testTenant, h.Team, h.ID, []byte(h.Secret))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The row is exactly SubscriptionFor's (ADR 15 decision 2), with the webhook's own secret.
+		if s.String() != want.String() || string(s.Secret) != h.Secret {
+			t.Errorf("subscription %d is %v, want %v with the webhook's secret", i, s, want)
+		}
+		if h.Endpoint != regEndpoint || !slices.Equal(h.Events, clickup.Events()) {
+			t.Errorf("webhook %s points at %q for %v, want %q for %v", h.ID, h.Endpoint, h.Events, regEndpoint, clickup.Events())
+		}
+	}
+}
+
+func TestReRegisteringUpdatesTheWebhookInPlace(t *testing.T) {
+	t.Parallel()
+	p, fake := newRegistrar(t, regEndpoint, "9001")
+	first := register(t, p, nil)
+	second := register(t, p, withoutSecrets(first))
+
+	if n := fake.Count(http.MethodPost, "/api/v2/team/"); n != 1 {
+		t.Errorf("%d webhooks were created, want 1: a re-registration updates the one it has", n)
+	}
+	if n := fake.Count(http.MethodPut, "/api/v2/webhook/"+first[0].External); n != 1 {
+		t.Errorf("the existing webhook was updated %d times, want 1", n)
+	}
+	if len(second) != 1 || second[0].External != first[0].External || second[0].Resource != first[0].Resource {
+		t.Errorf("re-registering gave %v, want the same webhook id on the same workspace as %v", second, first)
+	}
+	if len(second[0].Secret) == 0 || len(fake.Webhooks()) != 1 {
+		t.Errorf("the update must carry the webhook's secret and leave one webhook, have %d", len(fake.Webhooks()))
+	}
+}
+
+func TestAWebhookClickUpLostIsCreatedAgain(t *testing.T) {
+	t.Parallel()
+	p, fake := newRegistrar(t, regEndpoint, "9001")
+	first := register(t, p, nil)
+	fake.Forget(first[0].External)
+
+	second := register(t, p, withoutSecrets(first))
+	if len(second) != 1 || second[0].External == first[0].External {
+		t.Fatalf("got %v, want a new webhook id once ClickUp no longer has %s", second, first[0].External)
+	}
+	if hooks := fake.Webhooks(); len(hooks) != 1 || hooks[0].ID != second[0].External {
+		t.Errorf("ClickUp holds %v, want exactly the new webhook", hooks)
+	}
+}
+
+func TestRegisterRefuses(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		cred     provider.Credential
+		refuse   string // a path the fake answers 401 for
+		want     error
+	}{
+		{"no token field", regEndpoint, nil, "", provider.ErrBadCredential},
+		{"a token ClickUp refuses", regEndpoint, nil, "/api/v2/team", provider.ErrBadCredential},
+		{"no public URL", "", nil, "", provider.ErrNotConfigured},
+		{"not a vault credential", regEndpoint, "pk_a_string", "", provider.ErrBadCredential},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, fake := newRegistrar(t, tc.endpoint, "9001")
+			cred := tc.cred
+			switch {
+			case tc.name == "no token field":
+				cred = credential(t, map[string]string{"client_secret": regToken})
+			case cred == nil:
+				cred = credential(t, map[string]string{"token": regToken})
+			}
+			if tc.refuse != "" {
+				fake.Refuse(http.MethodGet, tc.refuse, http.StatusUnauthorized)
+			}
+			_, err := p.Register(context.Background(), testTenant, cred, nil)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			if strings.Contains(err.Error(), regToken) {
+				t.Errorf("the error carries the token: %v", err)
+			}
+			if len(fake.Webhooks()) != 0 {
+				t.Error("a refused registration left a webhook behind")
+			}
+		})
+	}
+}
+
+func TestRegisterRefusesAWorkspaceListItCannotUse(t *testing.T) {
+	t.Parallel()
+	many := make([]string, 101)
+	for i := range many {
+		many[i] = fmt.Sprintf("9%03d", i)
+	}
+	for name, teams := range map[string][]string{
+		"more workspaces than it will register": many,
+		"a workspace id that is not one":        {"9001", "../9002"},
+		"a workspace named twice":               {"9001", "9001"},
+		"an empty workspace id":                 {""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p, fake := newRegistrar(t, regEndpoint)
+			fake.SetTeams(teams...)
+			_, err := p.Register(context.Background(), testTenant, credential(t, map[string]string{"token": regToken}), nil)
+			if !errors.Is(err, clickup.ErrAPI) {
+				t.Errorf("err = %v, want ErrAPI", err)
+			}
+			if len(fake.Webhooks()) != 0 || fake.Count(http.MethodPost, "/") != 0 {
+				t.Error("a webhook was created from an answer that was refused")
+			}
+		})
+	}
+}
+
+func TestAFailedRegistrationRemovesTheWebhooksItCreated(t *testing.T) {
+	t.Parallel()
+	p, fake := newRegistrar(t, regEndpoint, "9001", "9002")
+	fake.Refuse(http.MethodPost, "/api/v2/team/9002/webhook", http.StatusInternalServerError)
+
+	_, err := p.Register(context.Background(), testTenant, credential(t, map[string]string{"token": regToken}), nil)
+	if !errors.Is(err, clickup.ErrAPI) {
+		t.Fatalf("err = %v, want ErrAPI", err)
+	}
+	if hooks := fake.Webhooks(); len(hooks) != 0 {
+		t.Errorf("ClickUp still holds %v: a webhook no row records goes on posting deliveries", hooks)
+	}
+	if fake.Count(http.MethodDelete, "/api/v2/webhook/") != 1 {
+		t.Errorf("calls %v, want the first workspace's webhook deleted again", fake.Calls())
+	}
+}
+
+func TestAFailedRegistrationKeepsAWebhookItOnlyUpdated(t *testing.T) {
+	t.Parallel()
+	p, fake := newRegistrar(t, regEndpoint, "9001")
+	first := register(t, p, nil)
+	fake.SetTeams("9001", "9002")
+	fake.Refuse(http.MethodPost, "/api/v2/team/9002/webhook", http.StatusInternalServerError)
+
+	if _, err := p.Register(context.Background(), testTenant, credential(t, map[string]string{"token": regToken}), withoutSecrets(first)); err == nil {
+		t.Fatal("Register succeeded with a workspace whose webhook could not be created")
+	}
+	// The row of 9001 still records this webhook, so deleting it would park every delivery.
+	if hooks := fake.Webhooks(); len(hooks) != 1 || hooks[0].ID != first[0].External {
+		t.Errorf("ClickUp holds %v, want the updated webhook %s kept", hooks, first[0].External)
+	}
+}
+
+func TestRegisterSaysWhenItCouldNotCleanUp(t *testing.T) {
+	t.Parallel()
+	p, fake := newRegistrar(t, regEndpoint, "9001", "9002")
+	fake.Refuse(http.MethodPost, "/api/v2/team/9002/webhook", http.StatusInternalServerError)
+	fake.Refuse(http.MethodDelete, "/api/v2/webhook/wh-0001", http.StatusInternalServerError)
+
+	_, err := p.Register(context.Background(), testTenant, credential(t, map[string]string{"token": regToken}), nil)
+	if err == nil || !strings.Contains(err.Error(), "could not be removed again") {
+		t.Fatalf("err = %v, want it to say a webhook was left at ClickUp", err)
+	}
+}
+
+func TestDeregisterDeletesTheWebhook(t *testing.T) {
+	t.Parallel()
+	p, fake := newRegistrar(t, regEndpoint, "9001")
+	subs := register(t, p, nil)
+
+	if err := p.Deregister(context.Background(), subs[0]); err != nil {
+		t.Fatalf("Deregister: %v", err)
+	}
+	if len(fake.Webhooks()) != 0 {
+		t.Error("the webhook is still at ClickUp")
+	}
+	// A second time finds nothing at ClickUp, which is already the state asked for.
+	if err := p.Deregister(context.Background(), subs[0]); err != nil {
+		t.Errorf("deregistering a webhook ClickUp no longer has: %v, want nil", err)
+	}
+}
+
+func TestDeregisterRefuses(t *testing.T) {
+	t.Parallel()
+	p, fake := newRegistrar(t, regEndpoint, "9001")
+	subs := register(t, p, nil)
+
+	fake.Refuse(http.MethodDelete, "/api/v2/webhook/"+subs[0].External, http.StatusInternalServerError)
+	if err := p.Deregister(context.Background(), subs[0]); !errors.Is(err, clickup.ErrAPI) {
+		t.Errorf("a ClickUp outage: err = %v, want ErrAPI", err)
+	}
+	fake.Refuse(http.MethodDelete, "/api/v2/webhook/"+subs[0].External, http.StatusUnauthorized)
+	if err := p.Deregister(context.Background(), subs[0]); !errors.Is(err, provider.ErrBadCredential) {
+		t.Errorf("a refused token: err = %v, want ErrBadCredential", err)
+	}
+	other := subs[0]
+	other.Provider = "slack"
+	if err := p.Deregister(context.Background(), other); !errors.Is(err, clickup.ErrBadRegistration) {
+		t.Errorf("another provider's subscription: err = %v, want ErrBadRegistration", err)
+	}
+	none := subs[0]
+	none.External = ""
+	if err := p.Deregister(context.Background(), none); !errors.Is(err, clickup.ErrBadRegistration) {
+		t.Errorf("no webhook id: err = %v, want ErrBadRegistration", err)
+	}
+
+	q, err := clickup.New(clickup.Options{Tokens: noToken{}, BaseURL: "https://clickup.invalid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Deregister(context.Background(), subs[0]); err == nil {
+		t.Error("a tenant with no token deregistered something")
+	}
+}
+
+func TestRenewReturnsTheSubscription(t *testing.T) {
+	t.Parallel()
+	p, _ := newRegistrar(t, regEndpoint, "9001")
+	s := provider.Subscription{ID: "s1", Tenant: testTenant, Provider: clickup.Key, Resource: "9001", External: "wh-1"}
+	got, err := p.Renew(context.Background(), s)
+	if err != nil || got.String() != s.String() {
+		t.Errorf("Renew = %v, %v, want the subscription unchanged: a ClickUp webhook does not expire", got, err)
+	}
+}
+
+func TestNewRefusesAWebhookEndpointThatIsNotAnOrigin(t *testing.T) {
+	t.Parallel()
+	for _, e := range []string{"lawang.example.com/ingress/clickup", "ftp://x/ingress/clickup",
+		"https://u:p@x/ingress/clickup", "https://x/ingress/clickup?a=b", "https://x/ingress/clickup#f", "https:///ingress/clickup"} {
+		if _, err := clickup.New(clickup.Options{Tokens: fixedToken("t"), WebhookEndpoint: e}); err == nil {
+			t.Errorf("New took the webhook endpoint %q", e)
+		}
+	}
+}
+
+// memVault is a vault.Vault in memory, refusing what the real one refuses about a missing entry.
+type memVault map[string]vault.Credential
+
+func (m memVault) Store(_ context.Context, t tenancy.ID, p string, c vault.Credential) error {
+	m[t.String()+"/"+p] = c
+	return nil
+}
+
+func (m memVault) Fetch(_ context.Context, t tenancy.ID, p string) (vault.Credential, error) {
+	c, ok := m[t.String()+"/"+p]
+	if !ok {
+		return vault.Credential{}, vault.ErrNotFound
+	}
+	return c, nil
+}
+
+func (m memVault) Revoke(_ context.Context, t tenancy.ID, p string) error {
+	if _, ok := m[t.String()+"/"+p]; !ok {
+		return vault.ErrNotFound
+	}
+	delete(m, t.String()+"/"+p)
+	return nil
+}
+
+// downVault is a vault whose backend does not answer.
+type downVault struct{ memVault }
+
+func (downVault) Fetch(context.Context, tenancy.ID, string) (vault.Credential, error) {
+	return vault.Credential{}, vault.ErrUnavailable
+}
+
+func TestVaultTokensReadsTheTokenField(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	v := memVault{}
+	tokens := clickup.VaultTokens(v)
+
+	if _, err := tokens.Token(ctx, testTenant); !errors.Is(err, clickup.ErrNoToken) {
+		t.Errorf("nothing stored: err = %v, want ErrNoToken", err)
+	}
+	_ = v.Store(ctx, testTenant, clickup.Key, credential(t, map[string]string{"client_secret": "x-1"}))
+	if _, err := tokens.Token(ctx, testTenant); !errors.Is(err, clickup.ErrNoToken) {
+		t.Errorf("no token field: err = %v, want ErrNoToken", err)
+	}
+	_ = v.Store(ctx, testTenant, "slack", credential(t, map[string]string{"token": "the-slack-one"}))
+	_ = v.Store(ctx, testTenant, clickup.Key, credential(t, map[string]string{"token": "the-clickup-one"}))
+	if tok, err := tokens.Token(ctx, testTenant); err != nil || tok != "the-clickup-one" {
+		t.Errorf("Token = %q, %v, want the ClickUp credential's token", tok, err)
+	}
+	if _, err := clickup.VaultTokens(downVault{}).Token(ctx, testTenant); !errors.Is(err, vault.ErrUnavailable) {
+		t.Errorf("a vault that does not answer: err = %v, want its own cause kept", err)
+	}
+}

@@ -188,6 +188,12 @@ the open question in reason 2. If B14 declines it, the work is an item of its ow
 hardening milestone rather than inside it, and which it is belongs to whoever holds the queue, not
 to this record.
 
+> **Declined by B14, 2026-11-29.** B14 did not take the column, and
+> [ADR 17](0017-operator-api.md) says why: reason 2 above still stands, sharper, because whether
+> `nango` and `azureapp` ship in v0.1.0 is the maintainer's open question. The work is an item of
+> its own, and placing it is the maintainer's. The M2 scan of a full connect is
+> `TestM2NoTableContainsTokenMaterialAfterAFullConnect`, and it uses this column as its control.
+
 **And B13's box stays ticked, on purpose.** The item's own three "Done when" clauses are the ones
 in `docs/backlog.md` and on issue #13, and all three are met and evidenced. M2's "Done when" also
 says "no table contains token material", which is the milestone's gate and not this item's: M2 is

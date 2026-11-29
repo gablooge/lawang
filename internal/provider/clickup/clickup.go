@@ -5,7 +5,9 @@
 // What it implements, and what it deliberately does not:
 //
 //   - provider.Provider and provider.WebhookSource. The webhook is the only way changes arrive
-//     in v0.1; the reconciler is B21 and the registrar is B14.
+//     in v0.1; the reconciler is B21.
+//   - provider.Registrar (registrar.go, B14): one workspace-level webhook per workspace the
+//     token can see, updated in place on a re-registration (ADR 17).
 //   - NOT provider.Degrader. A ClickUp webhook body does not carry the list the task is in, and
 //     the list is what the scope is made of, so a record built from the body alone would need a
 //     guessed scope, which is a second id for one version of one entity (ADR 4, decision 7).
@@ -91,24 +93,35 @@ type Options struct {
 	Burst int
 	// Now is the clock the rate limiter reads. Nil means time.Now.
 	Now func() time.Time
+	// WebhookEndpoint is the public URL ClickUp posts this deployment's deliveries to:
+	// LAWANG_PUBLIC_BASE_URL followed by /ingress/clickup. Empty means the deployment configured
+	// no public URL, and the registrar then refuses every registration with
+	// provider.ErrNotConfigured rather than registering a webhook nothing can reach. Hydration
+	// does not need it.
+	WebhookEndpoint string
 }
 
 // Provider is the ClickUp integration. Build one with New and register it like any other
 // provider. It is safe for concurrent use: everything in it is either immutable or, in the rate
 // limiter's case, guarded by its own mutex.
 type Provider struct {
-	api *api
+	api      *api
+	endpoint string
 }
 
 // New returns a ClickUp provider. It refuses an Options with no Tokens, and a BaseURL that is not
 // an absolute http or https URL without a query or a fragment, because that string is the prefix
-// of every request this package makes.
+// of every request this package makes. A WebhookEndpoint that is set is held to the same rule,
+// because it is the URL ClickUp will post a tenant's data to.
 func New(opts Options) (*Provider, error) {
 	a, err := newAPI(opts)
 	if err != nil {
 		return nil, err
 	}
-	return &Provider{api: a}, nil
+	if opts.WebhookEndpoint != "" && !absoluteHTTP(opts.WebhookEndpoint) {
+		return nil, errors.New("clickup: WebhookEndpoint must be an absolute http or https URL with no query, fragment or userinfo")
+	}
+	return &Provider{api: a, endpoint: opts.WebhookEndpoint}, nil
 }
 
 // Key is the provider key.

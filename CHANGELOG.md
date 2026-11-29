@@ -11,5 +11,10 @@ merged is the log in [docs/backlog.md](docs/backlog.md).
 
 ### Added
 
+- The `/v1` operator API (B14): operator credentials (`lawang operator issue|revoke <tenant>`),
+  the providers and their capabilities, and a connection's lifecycle, created, completed and
+  deleted. `lawang connect <provider>` drives it from the environment. ClickUp is registered in
+  `lawang serve`, with a registrar that updates a webhook in place and deregisters it on delete.
+
 - The community files: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, issue templates, a pull request
   template and `FUNDING.yml`.

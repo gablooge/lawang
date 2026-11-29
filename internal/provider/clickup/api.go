@@ -1,6 +1,7 @@
 package clickup
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -86,9 +87,7 @@ func newAPI(opts Options) (*api, error) {
 		base = DefaultBaseURL
 	}
 	base = strings.TrimSuffix(base, "/")
-	u, err := url.Parse(base)
-	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" ||
-		u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+	if !absoluteHTTP(base) {
 		// The base URL is the prefix of every request this package makes, and a tenant's token
 		// goes on every one of them, so a base URL that is not an absolute http or https origin
 		// is refused at start-up rather than sending a credential somewhere unintended.
@@ -119,11 +118,31 @@ func newAPI(opts Options) (*api, error) {
 	return &api{base: base, client: client, tokens: opts.Tokens, limiter: lim}, nil
 }
 
+// errUnauthorized is wrapped into the ErrAPI of a 401 or a 403, so that the registrar can tell an
+// operator a token was refused (provider.ErrBadCredential) while hydration, which only needs to
+// know the call failed, keeps reading ErrAPI.
+var errUnauthorized = errors.New("the token was refused")
+
+// absoluteHTTP reports whether s is an absolute http or https URL with a host and no query,
+// fragment or userinfo: the shape of the API's base URL and of the webhook endpoint, both of
+// which decide where a tenant's token or a tenant's data is sent.
+func absoluteHTTP(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" &&
+		u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.User == nil
+}
+
 // get makes one GET request and decodes its body into out.
 //
 // path is built from segments this package escaped, and query from url.Values, so nothing a
 // delivery carries can reach the URL as anything but one path segment or one parameter value.
 func (a *api) get(ctx context.Context, token, path string, query url.Values, out any) error {
+	return a.do(ctx, token, http.MethodGet, path, query, nil, out)
+}
+
+// do makes one request and decodes its body into out, which may be nil for a call whose answer
+// carries nothing this package reads. body is JSON this package encoded, or nil.
+func (a *api) do(ctx context.Context, token, method, path string, query url.Values, body []byte, out any) error {
 	if !a.limiter.allow() {
 		return ErrRateLimited
 	}
@@ -131,7 +150,11 @@ func (a *api) get(ctx context.Context, token, path string, query url.Values, out
 	if len(query) > 0 {
 		u += "?" + query.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+	var reqBody io.Reader = http.NoBody
+	if body != nil {
+		reqBody = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, reqBody)
 	if err != nil {
 		return fmt.Errorf("%w: the request could not be built", ErrAPI)
 	}
@@ -140,6 +163,9 @@ func (a *api) get(ctx context.Context, token, path string, query url.Values, out
 	// a ClickUp token is written anywhere.
 	req.Header.Set("Authorization", token)
 	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
 	// G704 (SSRF) is answered by construction rather than suppressed blindly: every byte of u
 	// comes from a.base, which newAPI parsed and held to an absolute http or https origin with
@@ -166,20 +192,25 @@ func (a *api) get(ctx context.Context, token, path string, query url.Values, out
 	case http.StatusOK:
 	case http.StatusNotFound:
 		return ErrNotFound
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("%w: %w (status %d)", ErrAPI, errUnauthorized, resp.StatusCode)
 	default:
 		// The status and nothing else. A ClickUp error body echoes the request, and a 401 body
 		// is the least useful place to go looking for a secret that might be in it.
 		return fmt.Errorf("%w: status %d", ErrAPI, resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if out == nil {
+		return nil // the deferred drain reads and discards what came back
+	}
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("%w: the response could not be read", ErrAPI)
 	}
-	if len(body) > maxResponseBytes {
+	if len(answer) > maxResponseBytes {
 		return fmt.Errorf("%w: the response is over %d bytes", ErrAPI, maxResponseBytes)
 	}
-	if err := json.Unmarshal(body, out); err != nil {
+	if err := json.Unmarshal(answer, out); err != nil {
 		// The decoder's message quotes the body.
 		return fmt.Errorf("%w: the response is not the JSON this call expects", ErrAPI)
 	}

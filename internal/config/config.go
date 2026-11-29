@@ -50,10 +50,9 @@ type Config struct {
 	// development generates one, so a Config that exists carries a key; see Load, ADR 16 and
 	// open decision 7.
 	//
-	// Nothing in the binary builds a vault yet: a vault is used by "lawang connect" and the
-	// operator API, which are backlog item B14, the way PublicBaseURL above was read here before
-	// B07 mounted the edge. The key is validated at start-up even so, because the alternative is
-	// a deployment that comes up, accepts deliveries, and refuses every credential operation
+	// serve builds the local vault with it (B14), for the operator API and for ClickUp's
+	// hydration. The key is validated at start-up by every role, because the alternative is a
+	// deployment that comes up, accepts deliveries, and refuses every credential operation
 	// afterwards.
 	VaultKey MasterKey
 }

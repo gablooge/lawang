@@ -1,6 +1,12 @@
 // Package acceptance holds the M1 acceptance suite: the whole pipeline, end to end, in one
 // process, proven on ClickUp (docs/roadmap.md, milestone M1, and backlog item B12).
 //
+// It also holds the M2 suite ([m2_test.go], backlog item B14): a ClickUp connection created,
+// completed and deleted through /v1 over a real socket, its webhook deregistered at a fake ClickUp
+// on delete, a re-registration that duplicates nothing on either side, a delivery for the
+// registered webhook stored for its tenant, and a scan of every table after a full connect for the
+// API token and the operator token. It runs in CI and has no live half.
+//
 // It has no code of its own. Everything is in the test files, because the suite composes packages
 // that are already built rather than adding anything to the program, and nothing the program runs
 // may depend on a test harness.

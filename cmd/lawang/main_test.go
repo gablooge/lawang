@@ -284,6 +284,15 @@ func TestRunServeExitsZeroAfterACleanShutdown(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("GET /healthz = %d, want 200", resp.StatusCode)
 	}
+	// The operator API is mounted, and asks for a credential before anything else.
+	resp, err = client.Get("http://" + addr + "/v1/health")
+	if err != nil {
+		t.Fatalf("GET /v1/health: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || !strings.HasPrefix(resp.Header.Get("WWW-Authenticate"), "Bearer") {
+		t.Errorf("GET /v1/health without a credential = %d, want 401 with a Bearer challenge", resp.StatusCode)
+	}
 	client.CloseIdleConnections()
 
 	cancel()
@@ -497,7 +506,13 @@ func TestServeSaysWhenTheAddressIsInUse(t *testing.T) {
 	defer cancel()
 	// A database that opens, because serve refuses on that first: the failure under test is the
 	// listener's.
-	cfg := config.Config{DatabaseURL: testdb.New(t).URL, ListenAddr: ln.Addr().String()}
+	// A vault key too, because serve builds the local vault before it listens and refuses to go
+	// without one.
+	key, err := config.ParseMasterKey(testVaultKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{DatabaseURL: testdb.New(t).URL, ListenAddr: ln.Addr().String(), VaultKey: key}
 	err = serve(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if !errors.Is(err, syscall.EADDRINUSE) {
 		t.Fatalf("serve on a taken port returned %v, want EADDRINUSE", err)
@@ -593,7 +608,7 @@ func TestServeAnswersHealthzAndShutsDownCleanly(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	handler, err := newHandler(emptyRegistry(t), stubHub{}, "", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler, err := newHandler(emptyRegistry(t), stubHub{}, "", slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

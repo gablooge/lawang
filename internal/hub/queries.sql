@@ -64,3 +64,27 @@ ON CONFLICT (tenant_id, provider, resource) DO UPDATE
        external_id  = EXCLUDED.external_id,
        secret       = EXCLUDED.secret
 RETURNING id, tenant_id, provider, resource, workspace_id, external_id;
+
+-- name: ListSubscriptions :many
+-- One tenant's subscriptions at one provider, for the operator API (B14): what a connection has
+-- registered, what a re-registration updates in place, and what a deletion deregisters. Runs bound
+-- to the tenant, as the application role, and the tenant_id predicate is there for the index
+-- (UNIQUE (tenant_id, provider, resource) leads with both columns) as much as for isolation, which
+-- row-level security already gives.
+--
+-- It does NOT return the secret, for the reason UpsertSubscription gives: the two candidate
+-- queries stay the only readers of that column.
+SELECT id, tenant_id, provider, resource, workspace_id, external_id
+  FROM subscriptions
+ WHERE tenant_id = @tenant_id
+   AND provider = @provider
+ ORDER BY resource
+ LIMIT @max_rows;
+
+-- name: DeleteSubscription :execrows
+-- Removes one subscription of the bound tenant, after its provider-side webhook has been
+-- deregistered (provider.Registrar.Deregister says why that order). Bound to the tenant, as the
+-- application role; another tenant's row is invisible and so is never deleted.
+DELETE FROM subscriptions
+ WHERE tenant_id = @tenant_id
+   AND id = @id;

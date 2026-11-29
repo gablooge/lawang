@@ -23,9 +23,13 @@ const usageHead = `Usage: lawang <command>
 Commands:
   serve     run the operator API and the webhook edge
   worker    drain the outbox and run the maintenance sweeps (NOT WIRED UP YET: the drain is a
-            package, and the command needs a sink per tenant, which arrives with the vault)
+            package, and the command needs a sink per tenant, which nothing configures yet)
   migrate   apply database migrations, as the non-superuser application role
             "migrate bootstrap" prints the one-time SQL an administrator runs first
+  operator  "operator issue <tenant>" creates the tenant if needed and prints a new operator
+            credential for the /v1 API, once; "operator revoke <tenant>" revokes all of them
+  connect   "connect <provider>" connects the tenant of LAWANG_OPERATOR_TOKEN to a provider
+            through a running serve, with the credential from the environment (below)
   version   print the version
   help      print this text (also -h and --help)
 
@@ -58,6 +62,7 @@ func buildUsage(vars []config.Variable) string {
 		}
 		fmt.Fprintf(&b, "      default: %s\n", v.Default)
 	}
+	b.WriteString(connectUsage)
 	b.WriteString(usageExitCodes)
 	return b.String()
 }
@@ -122,6 +127,18 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 			fmt.Fprint(stdout, migrations.Bootstrap)
 			return 0
 		}
+	case "connect":
+		// A client of /v1 and not a role: it needs no database and no vault key, so it never
+		// reaches config.Load.
+		if len(args) != 2 {
+			fmt.Fprintf(stderr, "lawang: usage: lawang connect <provider>\n\n%s", usage)
+			return 2
+		}
+		if err := connect(ctx, args[1], getenv, stdout); err != nil {
+			fmt.Fprintf(stderr, "lawang: connect: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 
 	var cmd func(context.Context, config.Config, *slog.Logger) error
@@ -132,6 +149,13 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		cmd = func(context.Context, config.Config, *slog.Logger) error { return errNotBuilt }
 	case "migrate":
 		cmd = migrate
+	case "operator":
+		if len(args) != 3 || (args[1] != "issue" && args[1] != "revoke") {
+			fmt.Fprintf(stderr, "lawang: usage: lawang operator issue|revoke <tenant>\n\n%s", usage)
+			return 2
+		}
+		cmd = operatorCommand(args[1], args[2], stdout)
+		args = args[:1] // the arguments are this command's, so there is nothing left to refuse
 	default:
 		// The word is not repeated: it is whatever was typed first, which can be a pasted database
 		// URL as easily as a typo, and stderr is the container log. The usage lists the real ones.
