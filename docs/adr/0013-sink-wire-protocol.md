@@ -175,7 +175,10 @@ So a receiver may rely on it: a v1 request holds records and nothing else. A rec
 refuse a v1 request that carries any other member (400, which halts); Lawang never sends one.
 Only the envelope is closed: a record document inside `records` stays open to new fields (ADR 4,
 decision 4), so a strict receiver must not refuse a whole request over a record field it does not
-know, which would halt that tenant over a new optional field.
+know, which would halt that tenant over a new optional field. The one exception is inside
+`visibility`, which is closed: an unknown field there is a reason to refuse the record, not to
+ignore the field (ADR 4; architecture section 6, "Reading rules for a sink"), and the receiver
+refuses that one record in the 2xx `rejected` list, never the whole request.
 
 It costs nothing today: the sink already sends exactly these two members. It was found while
 working out a receiver that writes Punk Records stores (`growth/punk-records-integration.md`,
