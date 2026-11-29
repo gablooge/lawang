@@ -139,8 +139,8 @@ paths:
                 connections:
                   - provider: clickup
                     state: active
-                    created_at: '2026-11-29T09:00:00.000000Z'
-                    updated_at: '2026-11-29T09:00:02.000000Z'
+                    created_at: '2026-11-29T09:00:00.412337Z'
+                    updated_at: '2026-11-29T09:00:02.090183Z'
                     subscriptions: []
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -157,8 +157,11 @@ paths:
         credential. A connection that exists already is returned as it stands, in whatever state it
         is in, with 200 instead of 201, so creating again is safe.
 
-        A provider this deployment does not serve is a 404, and so is a body with no `provider`
-        (it is read as the empty key, which no provider has).
+        A provider this deployment does not serve is a 404. **So, today, is a body with no
+        `provider`** (it is read as the empty key, which no provider has), where ADR 17 says a
+        missing field is a 400. That is a known defect, tracked in
+        [#84](https://github.com/gablooge/lawang/issues/84), and it will become a 400; until then,
+        treat a 400 and a 404 from this operation alike.
       requestBody:
         required: true
         content:
@@ -183,8 +186,8 @@ paths:
               example:
                 provider: clickup
                 state: pending
-                created_at: '2026-11-29T09:00:00.000000Z'
-                updated_at: '2026-11-29T09:00:00.000000Z'
+                created_at: '2026-11-29T09:00:00.412337Z'
+                updated_at: '2026-11-29T09:00:00.412337Z'
                 subscriptions: []
         '400':
           $ref: '#/components/responses/BadRequest'
@@ -216,8 +219,8 @@ paths:
               example:
                 provider: clickup
                 state: active
-                created_at: '2026-11-29T09:00:00.000000Z'
-                updated_at: '2026-11-29T09:00:02.000000Z'
+                created_at: '2026-11-29T09:00:00.412337Z'
+                updated_at: '2026-11-29T09:00:02.090183Z'
                 subscriptions:
                   - id: 01JDQ6B3Z8V4K2M9N5P7R1S3T6
                     resource: '9012345'
@@ -350,7 +353,7 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
           example:
-            error: 'provider: the credential was refused: the token was refused'
+            error: 'provider: the credential was refused: clickup: the API call failed: the token was refused (status 401)'
     Unauthorized:
       description: |
         No operator credential, more than one, another scheme, a malformed token or one nobody

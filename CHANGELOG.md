@@ -16,5 +16,9 @@ merged is the log in [docs/backlog.md](docs/backlog.md).
   deleted. `lawang connect <provider>` drives it from the environment. ClickUp is registered in
   `lawang serve`, with a registrar that updates a webhook in place and deregisters it on delete.
 
+- The `/v1` operator API's spec and reference (#81): `docs/api/openapi.yaml` (OpenAPI 3.1, every
+  route, body, error and status code) and `docs/api/README.md`, a `curl` walkthrough whose answers
+  a test checks against the API.
+
 - The community files: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, issue templates, a pull request
   template and `FUNDING.yml`.

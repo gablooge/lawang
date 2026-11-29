@@ -1,6 +1,7 @@
 package operator_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -223,10 +224,11 @@ func TestTheUndoOutlivesTheRequest(t *testing.T) {
 		r.onRegister = cancel
 		r.registerErr = context.Canceled
 	})
+	body := []byte(`{"credential":{"token":"a-token-that-never-registered"}}`)
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://lawang.test/v1/connections/"+regKey+"/complete",
-		strings.NewReader(`{"credential":{"token":"a-token-that-never-registered"}}`))
+		bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+tok)
-	e.handler.ServeHTTP(httptest.NewRecorder(), req)
+	e.serve(e.handler, req, body)
 	if ctx.Err() == nil {
 		t.Fatal("the request's context was never cancelled, so this proves nothing")
 	}
@@ -311,9 +313,7 @@ func TestAMalformedCredentialIsRefusedBeforeTheDatabase(t *testing.T) {
 	status := func(authorization string) int {
 		req := httptest.NewRequestWithContext(e.ctx, http.MethodGet, "http://lawang.test/v1/health", nil)
 		req.Header.Set("Authorization", authorization)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec.Code
+		return e.serve(h, req, nil).status
 	}
 	for name, token := range map[string]string{
 		"no prefix":         "xxxx" + valid[len(operator.TokenPrefix):],

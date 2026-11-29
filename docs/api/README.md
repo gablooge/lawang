@@ -9,6 +9,9 @@ webhooks), reads it and deletes it.
   status code. A test in `internal/operator` fails when a route is mounted without a spec entry or
   the spec lists one the API does not mount, and checks every answer the package's tests get
   against it.
+- **This walkthrough is tested too**: `internal/operator` runs every `curl` step below against the
+  API, with ClickUp served by a fake, and compares each answer with the one shown here (only the
+  timestamps, the ids and ClickUp's webhook ids differ from run to run).
 - **The design** is [ADR 17](../adr/0017-operator-api.md).
 - **`lawang connect <provider>`** does the create and the complete below in one command, reading
   every secret from the environment. Use it unless you are writing a client of your own.
@@ -96,8 +99,12 @@ curl -sS -H @"$LAWANG_AUTH" -H 'Content-Type: application/json' \
 
 <!-- response: POST /v1/connections 201 -->
 ```json
-{"provider":"clickup","state":"pending","created_at":"2026-11-29T09:00:00.000000Z","updated_at":"2026-11-29T09:00:00.000000Z","subscriptions":[]}
+{"provider":"clickup","state":"pending","created_at":"2026-11-29T09:00:00.412337Z","updated_at":"2026-11-29T09:00:00.412337Z","subscriptions":[]}
 ```
+
+A provider this deployment does not serve is a 404. So, today, is a body with no `provider`,
+where a 400 is meant: that is a known defect, tracked in
+[#84](https://github.com/gablooge/lawang/issues/84), so treat the two alike for now.
 
 Creating it again is safe: the existing connection comes back unchanged, with 200 instead of 201.
 
@@ -108,7 +115,7 @@ curl -sS -H @"$LAWANG_AUTH" -H 'Content-Type: application/json' \
 
 <!-- response: POST /v1/connections 200 -->
 ```json
-{"provider":"clickup","state":"pending","created_at":"2026-11-29T09:00:00.000000Z","updated_at":"2026-11-29T09:00:00.000000Z","subscriptions":[]}
+{"provider":"clickup","state":"pending","created_at":"2026-11-29T09:00:00.412337Z","updated_at":"2026-11-29T09:00:00.412337Z","subscriptions":[]}
 ```
 
 ## Complete it with the provider credential
@@ -125,7 +132,7 @@ printf '{"credential":{"token":"%s"}}' "$CLICKUP_TOKEN" |
 
 <!-- response: POST /v1/connections/{provider}/complete 200 -->
 ```json
-{"provider":"clickup","state":"active","created_at":"2026-11-29T09:00:00.000000Z","updated_at":"2026-11-29T09:00:02.000000Z","subscriptions":[{"id":"01JDQ6B3Z8V4K2M9N5P7R1S3T6","resource":"9012345","external":"4b6c0a2e-1f3d-4e5a-9b8c-7d6e5f4a3b2c"}]}
+{"provider":"clickup","state":"active","created_at":"2026-11-29T09:00:00.412337Z","updated_at":"2026-11-29T09:00:02.090183Z","subscriptions":[{"id":"01JDQ6B3Z8V4K2M9N5P7R1S3T6","resource":"9012345","external":"4b6c0a2e-1f3d-4e5a-9b8c-7d6e5f4a3b2c"}]}
 ```
 
 Completing again re-registers in place: the webhooks are updated rather than created, the
@@ -141,7 +148,7 @@ printf '{"credential":{"token":"%s"}}' "$WRONG_TOKEN" |
 
 <!-- response: POST /v1/connections/{provider}/complete 400 -->
 ```json
-{"error":"provider: the credential was refused: the token was refused"}
+{"error":"provider: the credential was refused: clickup: the API call failed: the token was refused (status 401)"}
 ```
 
 ## Read it
@@ -154,7 +161,7 @@ curl -sS -H @"$LAWANG_AUTH" "$LAWANG_API_URL/v1/connections/clickup"
 
 <!-- response: GET /v1/connections/{provider} 200 -->
 ```json
-{"provider":"clickup","state":"active","created_at":"2026-11-29T09:00:00.000000Z","updated_at":"2026-11-29T09:00:02.000000Z","subscriptions":[{"id":"01JDQ6B3Z8V4K2M9N5P7R1S3T6","resource":"9012345","external":"4b6c0a2e-1f3d-4e5a-9b8c-7d6e5f4a3b2c"}]}
+{"provider":"clickup","state":"active","created_at":"2026-11-29T09:00:00.412337Z","updated_at":"2026-11-29T09:00:02.090183Z","subscriptions":[{"id":"01JDQ6B3Z8V4K2M9N5P7R1S3T6","resource":"9012345","external":"4b6c0a2e-1f3d-4e5a-9b8c-7d6e5f4a3b2c"}]}
 ```
 
 Every connection of the tenant. **A listing carries no subscriptions**: the array is always empty
@@ -166,7 +173,7 @@ curl -sS -H @"$LAWANG_AUTH" "$LAWANG_API_URL/v1/connections"
 
 <!-- response: GET /v1/connections 200 -->
 ```json
-{"connections":[{"provider":"clickup","state":"active","created_at":"2026-11-29T09:00:00.000000Z","updated_at":"2026-11-29T09:00:02.000000Z","subscriptions":[]}]}
+{"connections":[{"provider":"clickup","state":"active","created_at":"2026-11-29T09:00:00.412337Z","updated_at":"2026-11-29T09:00:02.090183Z","subscriptions":[]}]}
 ```
 
 ## Delete it

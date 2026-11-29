@@ -1,7 +1,6 @@
 package operator_test
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -27,10 +26,9 @@ import (
 	"github.com/gablooge/lawang/internal/vault"
 )
 
-// The spec and the reference this file holds to the code (docs/api, issue #81).
+// The spec this file holds to the code (docs/api, issue #81). The reference is reference_test.go's.
 const (
-	specFile   = "../../docs/api/openapi.yaml"
-	readmeFile = "../../docs/api/README.md"
+	specFile = "../../docs/api/openapi.yaml"
 	// specURL is the name the spec is given inside the schema compiler. It resolves nowhere: the
 	// compiler is handed the document and loads nothing from the network.
 	specURL = "https://lawang.invalid/docs/api/openapi.json"
@@ -462,6 +460,10 @@ func TestTheSpecAndTheMountedRoutesAgree(t *testing.T) {
 		if strings.Contains(rt.Path, "...}") || strings.Contains(rt.Path, "{$}") {
 			t.Errorf("route %s %s uses a net/http wildcard OpenAPI has no spelling for", rt.Method, rt.Path)
 		}
+		if strings.HasSuffix(rt.Path, "/") {
+			// net/http matches it as a whole subtree, and OpenAPI reads it as one literal path.
+			t.Errorf("route %s %s ends in a slash, so it answers a subtree the spec cannot describe", rt.Method, rt.Path)
+		}
 		mounted[rt.Method+" "+rt.Path] = true
 	}
 	if len(mounted) == 0 {
@@ -526,206 +528,3 @@ func TestEveryPathParameterIsDeclared(t *testing.T) {
 		}
 	}
 }
-
-// readmeExample is one response the reference shows, with the curl command shown before it.
-type readmeExample struct {
-	line           int
-	method, target string // what the curl command sends
-	annotated      string // the operation and status the reference says it is
-	status         int
-	body           []byte
-}
-
-var (
-	responseMarker = regexp.MustCompile(`^<!-- response: (GET|POST|DELETE|PUT|PATCH) (/\S*) (\d{3}) -->$`)
-	curlURL        = regexp.MustCompile(`"\$LAWANG_API_URL(/[^"]*)"`)
-	curlMethod     = regexp.MustCompile(`(?:^|\s)-X\s+([A-Z]+)`)
-)
-
-// readmeExamples reads every response the reference shows. A response is a json block marked
-// with "<!-- response: METHOD /v1/template STATUS -->" on the line before its fence, and the
-// request is the last curl command in the sh block before it.
-func readmeExamples(t *testing.T) []readmeExample {
-	t.Helper()
-	f, err := os.Open(readmeFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	var (
-		out                []readmeExample
-		cur                *readmeExample
-		fence              string // the language of the open block, "" outside one
-		inBody             bool
-		lastCurl, curlNext string
-		n                  int
-	)
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		n++
-		line := sc.Text()
-		switch {
-		case fence == "" && strings.HasPrefix(line, "```"):
-			fence = strings.TrimPrefix(line, "```")
-			if fence == "" {
-				fence = "text"
-			}
-			inBody = cur != nil && fence == "json"
-			if cur != nil && !inBody {
-				t.Errorf("README.md:%d: a response marker is followed by a %s block, not json", cur.line, fence)
-				cur = nil
-			}
-		case fence != "" && line == "```":
-			if inBody {
-				out = append(out, *cur)
-				cur, inBody = nil, false
-			}
-			fence = ""
-		case inBody:
-			cur.body = append(append(cur.body, line...), '\n')
-		case fence == "sh":
-			// A curl command may continue over lines ending in a backslash.
-			if strings.HasPrefix(strings.TrimSpace(line), "curl ") || strings.Contains(line, "| curl ") {
-				curlNext = line
-			} else if curlNext != "" {
-				curlNext += " " + line
-			}
-			if curlNext != "" && !strings.HasSuffix(line, `\`) {
-				lastCurl, curlNext = curlNext, ""
-			}
-		case fence == "":
-			if m := responseMarker.FindStringSubmatch(line); m != nil {
-				if lastCurl == "" {
-					t.Fatalf("README.md:%d: a response with no curl command before it", n)
-				}
-				status, _ := strconv.Atoi(m[3])
-				ex := readmeExample{line: n, annotated: m[1] + " " + m[2], status: status, method: "GET"}
-				if u := curlURL.FindStringSubmatch(lastCurl); u != nil {
-					ex.target = u[1]
-				} else {
-					t.Fatalf("README.md:%d: the curl command before it names no \"$LAWANG_API_URL/...\"", n)
-				}
-				if mm := curlMethod.FindStringSubmatch(lastCurl); mm != nil {
-					ex.method = mm[1]
-				} else if strings.Contains(lastCurl, " --data") || strings.Contains(lastCurl, " -d ") {
-					ex.method = http.MethodPost
-				}
-				cur, lastCurl = &ex, ""
-			}
-		}
-	}
-	if err := sc.Err(); err != nil {
-		t.Fatal(err)
-	}
-	if cur != nil {
-		t.Errorf("README.md:%d: a response marker with no json block after it", cur.line)
-	}
-	return out
-}
-
-// TestTheReferenceExamplesAreWhatTheSpecSays holds every response docs/api/README.md shows to the
-// spec: the curl command before it reaches the operation the marker names, the status is one the
-// spec lists for it, and the body is valid against the schema for that status.
-func TestTheReferenceExamplesAreWhatTheSpecSays(t *testing.T) {
-	t.Parallel()
-	s := spec(t)
-	examples := readmeExamples(t)
-	if len(examples) < 8 {
-		t.Fatalf("README.md shows %d marked responses, want one for each step of the walkthrough", len(examples))
-	}
-	for _, ex := range examples {
-		op := s.operation(ex.method, ex.target)
-		if op == nil {
-			t.Errorf("README.md:%d: %s %s reaches no operation of the spec", ex.line, ex.method, ex.target)
-			continue
-		}
-		if op.pattern != ex.annotated {
-			t.Errorf("README.md:%d: the curl command reaches %s, and the marker says %s", ex.line, op.pattern, ex.annotated)
-			continue
-		}
-		resp, ok := op.responses[ex.status]
-		if !ok {
-			t.Errorf("README.md:%d: %s does not answer %d", ex.line, op.pattern, ex.status)
-			continue
-		}
-		if err := validateJSON(resp.schema, ex.body); err != nil {
-			t.Errorf("README.md:%d: the %s %d example is refused by the spec: %v", ex.line, op.pattern, ex.status, err)
-		}
-	}
-}
-
-// TestTheReferenceWalkthroughIsWhatTheAPIAnswers runs the steps docs/api/README.md walks through
-// against the API, and checks that every response the reference shows, by operation and status,
-// is one the API gave here. With checkAgainstSpec on every answer, and the test above holding the
-// examples to the same schemas, the reference shows what the API answers.
-func TestTheReferenceWalkthroughIsWhatTheAPIAnswers(t *testing.T) {
-	t.Parallel()
-	e := setup(t)
-	s := spec(t)
-	tok := e.issue(tenantA)
-	seen := map[string]bool{}
-	step := func(token, method, target string, body any) {
-		t.Helper()
-		r := e.do(token, method, target, body)
-		if op := s.operation(method, target); op != nil {
-			seen[fmt.Sprintf("%s %d", op.pattern, r.status)] = true
-		}
-	}
-	step(tok, http.MethodGet, "/v1/health", nil)
-	step(tok, http.MethodGet, "/v1/providers", nil)
-	step(tok, http.MethodGet, "/v1/providers/"+regKey, nil)
-	step(tok, http.MethodPost, "/v1/connections", map[string]string{"provider": regKey})
-	step(tok, http.MethodPost, "/v1/connections", map[string]string{"provider": regKey})
-	step(tok, http.MethodPost, "/v1/connections/"+regKey+"/complete", map[string]any{"credential": map[string]string{"token": goodToken}})
-	step(tok, http.MethodGet, "/v1/connections/"+regKey, nil)
-	step(tok, http.MethodGet, "/v1/connections", nil)
-	step(tok, http.MethodPost, "/v1/connections/"+regKey+"/complete", map[string]any{"credential": map[string]string{"token": "not-it"}})
-	step(tok, http.MethodDelete, "/v1/connections/"+regKey, nil)
-	step(tok, http.MethodGet, "/v1/connections/"+regKey, nil)
-	step("", http.MethodGet, "/v1/health", nil)
-
-	for _, ex := range readmeExamples(t) {
-		key := fmt.Sprintf("%s %d", ex.annotated, ex.status)
-		if !seen[key] {
-			t.Errorf("README.md:%d shows %s, and the walkthrough never got that answer from the API", ex.line, key)
-		}
-	}
-}
-
-// TestEveryAnswerIsCheckedAgainstTheSpec is the control for checkAgainstSpec: an answer the spec
-// does not allow is reported, so the silence of every other test means something.
-func TestEveryAnswerIsCheckedAgainstTheSpec(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name           string
-		method, target string
-		r              response
-	}{
-		{"a status the spec does not list", http.MethodGet, "/v1/health",
-			response{status: http.StatusTeapot, body: []byte(`{"error":"x"}`)}},
-		{"a field the schema does not have", http.MethodGet, "/v1/health",
-			response{status: http.StatusOK, body: []byte(`{"status":"ok","tenant":"t","secret":"x"}`)}},
-		{"a 401 without its challenge", http.MethodGet, "/v1/connections",
-			response{status: http.StatusUnauthorized, header: http.Header{}, body: []byte(`{"error":"x"}`)}},
-		{"the rest of /v1 answering 200", http.MethodGet, "/v1/nothing",
-			response{status: http.StatusOK, body: []byte(`{"error":"x"}`)}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			rec := &recordingTB{TB: t}
-			checkAgainstSpec(rec, tc.method, tc.target, nil, tc.r)
-			if !rec.failed {
-				t.Error("checkAgainstSpec let it through")
-			}
-		})
-	}
-}
-
-// recordingTB records a failure instead of failing, for the control above.
-type recordingTB struct {
-	testing.TB
-	failed bool
-}
-
-func (r *recordingTB) Errorf(string, ...any) { r.failed = true }
-func (r *recordingTB) Helper()               {}
