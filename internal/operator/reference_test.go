@@ -40,9 +40,13 @@ const (
 	referenceToken     = "lawang-test-clickup-token-7c2e"
 )
 
+// referenceEnv are the variables a step may pipe into curl on stdin, through printf, and the value
+// each stands for here. A step naming any other is refused. LAWANG_SINK_TOKEN is the sink's bearer
+// token, for the /v1/sink steps.
 var referenceEnv = map[string]string{
-	"CLICKUP_TOKEN": referenceToken,
-	"WRONG_TOKEN":   "lawang-test-a-token-clickup-refuses",
+	"CLICKUP_TOKEN":     referenceToken,
+	"WRONG_TOKEN":       "lawang-test-a-token-clickup-refuses",
+	"LAWANG_SINK_TOKEN": "lawang-test-sink-token-5d1b",
 }
 
 // readmeStep is one step of the reference: the request its curl command sends and the answer it
@@ -59,10 +63,11 @@ type readmeStep struct {
 
 var (
 	responseMarker = regexp.MustCompile(`^<!-- response: ([A-Z]+) (/\S*) (\d{3}) -->$`)
-	curlURL        = regexp.MustCompile(`^"\$LAWANG_API_URL(/[^"$]*)"$`)
-	curlData       = regexp.MustCompile(`^'([^']*)'$`)
-	curlMethod     = regexp.MustCompile(`^(GET|POST|DELETE|PUT|PATCH)$`)
-	printfPipe     = regexp.MustCompile(`^printf '([^'$]*)' "\$([A-Z_]+)" \| (curl .*)$`)
+	// curlURL is the one URL word: a path under the API, and no query, which no step needs.
+	curlURL    = regexp.MustCompile(`^"\$LAWANG_API_URL(/[^"$?#` + "`" + `\\]*)"$`)
+	curlData   = regexp.MustCompile(`^'([^']*)'$`)
+	curlMethod = regexp.MustCompile(`^(GET|POST|DELETE|PUT|PATCH)$`)
+	printfPipe = regexp.MustCompile(`^printf '([^'$]*)' "\$([A-Z_]+)" \| (curl .*)$`)
 	// shellVar is a parameter expansion, in any of its spellings.
 	shellVar = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)?`)
 )
@@ -111,12 +116,35 @@ func curlWords(cmd string) ([]string, error) {
 	return words, nil
 }
 
+// httpClients are the commands, other than curl, that could send a request from a setup line,
+// where nothing would hold them to the rules a step is held to.
+var httpClients = map[string]bool{
+	"wget": true, "http": true, "https": true, "xh": true, "httpie": true,
+	"nc": true, "ncat": true, "socat": true, "telnet": true,
+}
+
+// otherHTTPClient returns the first command of a sh line that is an HTTP client other than curl.
+func otherHTTPClient(cmd string) string {
+	for _, w := range strings.FieldsFunc(cmd, func(r rune) bool { return strings.ContainsRune(" \t|;&()`$\"'", r) }) {
+		if httpClients[w] {
+			return w
+		}
+	}
+	return ""
+}
+
 // curlStep reads the request out of one logical curl command line. It refuses every curl option
 // the reference has no use for and every variable but the two curlVars names, so that the rule the
 // reference opens with (no token on a command line) is a test and not a convention, and so that a
 // command cannot send something the walkthrough does not.
 func curlStep(cmd string) (readmeStep, error) {
 	var s readmeStep
+	// A backtick is a command substitution even inside double quotes, and its output lands in
+	// curl's argv; a backslash is an escape the word splitter below does not model. Neither is in
+	// any step, so both are refused anywhere in one.
+	if strings.ContainsAny(cmd, "`\\") {
+		return s, fmt.Errorf("a step has no backtick and no backslash: %s", cmd)
+	}
 	stdin := ""
 	if m := printfPipe.FindStringSubmatch(cmd); m != nil {
 		if strings.Count(m[1], "%s") != 1 {
@@ -129,6 +157,10 @@ func curlStep(cmd string) (readmeStep, error) {
 		stdin, cmd = strings.Replace(m[1], "%s", v, 1), m[3]
 	} else if !strings.HasPrefix(cmd, "curl ") {
 		return s, fmt.Errorf("a step is curl, or printf piped to curl: %s", cmd)
+	}
+	// One command: no second one after it, no redirection, no background job, no further pipe.
+	if strings.ContainsAny(cmd, ";&|<>") {
+		return s, fmt.Errorf("a step is one curl command, with no ; & | < or > in it: %s", cmd)
 	}
 	for _, m := range shellVar.FindAllStringSubmatch(cmd, -1) {
 		if !curlVars[m[1]] || strings.HasPrefix(m[0], "${") {
@@ -156,6 +188,9 @@ func curlStep(cmd string) (readmeStep, error) {
 		case w == "-X" && curlMethod.MatchString(next):
 			s.method = next
 			i++
+		case w == "--data" && strings.HasPrefix(next, "'@"):
+			// curl reads --data @file as the file's contents, which is not what this test would send.
+			return s, fmt.Errorf("a --data body is written out, never read from a file with @: %s", cmd)
 		case w == "--data" && curlData.MatchString(next) && s.body == nil:
 			s.body = []byte(curlData.FindStringSubmatch(next)[1])
 			i++
@@ -235,7 +270,14 @@ func readmeSteps(t *testing.T) []readmeStep {
 			}
 			cmd := strings.TrimSpace(logical)
 			logical = ""
-			if !strings.Contains(cmd, "curl ") || strings.HasPrefix(cmd, "#") {
+			if strings.HasPrefix(cmd, "#") {
+				continue
+			}
+			if c := otherHTTPClient(cmd); c != "" {
+				t.Fatalf("README.md:%d: %s is run here, and the reference makes its requests with curl only, "+
+					"which this test reads: %s", n, c, cmd)
+			}
+			if !strings.Contains(cmd, "curl ") {
 				continue
 			}
 			if pending != nil {
@@ -378,6 +420,9 @@ func TestTheReferenceWalkthroughIsWhatTheAPIAnswers(t *testing.T) {
 				st.line, st.method, st.target, bytes.TrimSpace(r.body), bytes.TrimSpace(st.response), gotJSON, wantJSON)
 		}
 	}
+	if err := sameOrder(answers, examples); err != nil {
+		t.Errorf("README.md: %v", err)
+	}
 }
 
 // The values a normalizer compares by where they first appeared, because they differ on every run.
@@ -396,6 +441,49 @@ var (
 type normalizer struct {
 	reference bool // the examples: an external id must look like the UUID ClickUp issues
 	seen      map[string]map[string]int
+	instants  []time.Time // the timestamps by placeholder number, from 1
+}
+
+// createdNotAfterUpdated refuses an object whose updated_at is before its created_at, which no
+// row the API reads can have.
+func createdNotAfterUpdated(v map[string]any) error {
+	c, okc := v["created_at"].(string)
+	u, oku := v["updated_at"].(string)
+	if !okc || !oku {
+		return nil
+	}
+	ct, err := time.Parse(time.RFC3339Nano, c)
+	if err != nil {
+		return fmt.Errorf("created_at is not a timestamp: %q", c)
+	}
+	ut, err := time.Parse(time.RFC3339Nano, u)
+	if err != nil {
+		return fmt.Errorf("updated_at is not a timestamp: %q", u)
+	}
+	if ut.Before(ct) {
+		return fmt.Errorf("updated_at %s is before created_at %s", u, c)
+	}
+	return nil
+}
+
+// sameOrder reports where two normalizers that numbered the same placeholders disagree about which
+// of two timestamps came first. Equal placeholders already pin which instants are equal; this pins
+// their order, so the reference cannot show an instant before one the API answered after it.
+func sameOrder(answers, examples *normalizer) error {
+	if len(answers.instants) != len(examples.instants) {
+		return fmt.Errorf("the API answered %d distinct timestamps, and the reference shows %d",
+			len(answers.instants), len(examples.instants))
+	}
+	for i := range answers.instants {
+		for j := i + 1; j < len(answers.instants); j++ {
+			if a, e := answers.instants[i].Compare(answers.instants[j]), examples.instants[i].Compare(examples.instants[j]); a != e {
+				return fmt.Errorf("timestamps <time#%d> and <time#%d> are in one order in the API's answers (%d) "+
+					"and in another in the reference (%s, %s)", i+1, j+1, a,
+					examples.instants[i].Format(time.RFC3339Nano), examples.instants[j].Format(time.RFC3339Nano))
+			}
+		}
+	}
+	return nil
 }
 
 func newNormalizer(reference bool) *normalizer {
@@ -427,6 +515,9 @@ func (n *normalizer) normalize(body []byte) (any, error) {
 	walk = func(v any) (any, error) {
 		switch v := v.(type) {
 		case map[string]any:
+			if err := createdNotAfterUpdated(v); err != nil {
+				return nil, err
+			}
 			for _, k := range slices.Sorted(maps.Keys(v)) {
 				s, isString := v[k].(string)
 				switch {
@@ -436,7 +527,11 @@ func (n *normalizer) normalize(body []byte) (any, error) {
 						return nil, fmt.Errorf("%s is not a timestamp: %q", k, s)
 					}
 					// By the instant, so that two spellings of one instant are one value.
-					v[k] = n.placeholder("time", strconv.FormatInt(ts.UnixNano(), 10))
+					key := strconv.FormatInt(ts.UnixNano(), 10)
+					if _, ok := n.seen["time"][key]; !ok {
+						n.instants = append(n.instants, ts)
+					}
+					v[k] = n.placeholder("time", key)
 				case k == "id" && isString:
 					if !ulidPattern.MatchString(s) {
 						return nil, fmt.Errorf("id is not a ULID: %q", s)
