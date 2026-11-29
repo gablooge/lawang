@@ -45,6 +45,13 @@ type regEnv struct {
 
 func setupRegistration(t *testing.T) *regEnv {
 	t.Helper()
+	return setupRegistrationLogging(t, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+// setupRegistrationLogging is setupRegistration with the hub logging to log, for the tests that
+// read what the hub said.
+func setupRegistrationLogging(t *testing.T, log *slog.Logger) *regEnv {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
 	tdb := testdb.New(t)
@@ -61,7 +68,7 @@ func setupRegistration(t *testing.T) *regEnv {
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
-	h, err := hub.New(db, reg, hub.Options{Logger: discard})
+	h, err := hub.New(db, reg, hub.Options{Logger: log})
 	if err != nil {
 		t.Fatalf("hub.New: %v", err)
 	}
@@ -91,6 +98,13 @@ func (r *regEnv) deliver(teamID string, secret []byte, receivedAt time.Time) ing
 	r.t.Helper()
 	body := []byte(`{"type":"event_callback","team_id":"` + teamID + `","api_app_id":"A0PLACEHOLD","event":` +
 		`{"type":"message","channel":"C0GENERAL","user":"U0PLACEBEN","text":"x","ts":"1752064245.000200","channel_type":"channel"}}`)
+	return r.deliverBody(body, secret, receivedAt)
+}
+
+// deliverBody runs body through the hub, signed with secret at signedAt and received at
+// receivedAt.
+func (r *regEnv) deliverBody(body, secret []byte, receivedAt time.Time) ingress.Verdict {
+	r.t.Helper()
 	stamp := stampOf(signedAt)
 	h := http.Header{}
 	h.Set(slack.TimestampHeader, stamp)
@@ -192,6 +206,54 @@ func TestWorkspacesAndTenantsResolveToThemselves(t *testing.T) {
 	if got := e2.deliver(team1, secretB, signedAt); got != ingress.Unverified {
 		t.Errorf("tenant A's workspace signed with tenant B's secret: %s, want unverified (401)", got)
 	}
+}
+
+// One Slack app per deployment (ADR 18, decision 2, the maintainer's of 2026-11-29) means one
+// signing secret, so two tenants who connect one workspace both verify every delivery from it, and
+// the hub parks it as ambiguous rather than choosing (ADR 11). B19's registrar is what refuses the
+// second registration; until it does, this is the answer, and it stores nothing under either
+// tenant.
+func TestTwoTenantsOnOneWorkspaceThroughTheOneAppAreParked(t *testing.T) {
+	t.Parallel()
+	e := setupRegistration(t)
+	e.register(tenantA, team1, secretA)
+	e.register(tenantB, team1, secretA)
+	if got := e.deliver(team1, secretA, signedAt); got != ingress.Parked {
+		t.Fatalf("verdict = %s, want parked", got)
+	}
+	for _, row := range e.outbox() {
+		if row.Tenant != "_parked" {
+			t.Fatalf("an ambiguous delivery was stored under tenant %s", row.Tenant)
+		}
+	}
+}
+
+// outboxRow is one row of the outbox, whoever owns it, parked rows included.
+type outboxRow struct {
+	Tenant string
+	Body   []byte
+}
+
+func (r *regEnv) outbox() []outboxRow {
+	r.t.Helper()
+	conn, err := pgx.Connect(r.ctx, r.tdb.AdminURL)
+	if err != nil {
+		r.t.Fatalf("connect: %v", err)
+	}
+	defer func() { _ = conn.Close(r.ctx) }()
+	q, err := conn.Query(r.ctx, `SELECT tenant_id, raw_body FROM lawang.outbox ORDER BY seq`)
+	if err != nil {
+		r.t.Fatalf("read the outbox: %v", err)
+	}
+	got, err := pgx.CollectRows(q, func(row pgx.CollectableRow) (outboxRow, error) {
+		var o outboxRow
+		err := row.Scan(&o.Tenant, &o.Body)
+		return o, err
+	})
+	if err != nil {
+		r.t.Fatalf("read the outbox: %v", err)
+	}
+	return got
 }
 
 // Registering a workspace again updates its row rather than adding one, which is what lets an

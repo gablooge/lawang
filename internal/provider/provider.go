@@ -280,6 +280,29 @@ type WebhookSource interface {
 	Parse(body []byte) ([]Change, error)
 }
 
+// Ignorer is the optional capability of a WebhookSource that is sent an event it never stores,
+// and that cannot opt out of being sent it. Slack delivers message_deleted to every app
+// subscribed to message events, and its body carries the deleted text (previous_message), which
+// is exactly the text this program must not keep.
+//
+// The hub asks before it writes anything, and a delivery the provider ignores is answered 2xx and
+// written nowhere: not to the outbox, not to the parked rows, whatever the hub would otherwise
+// have decided about its owner. Verification still runs where there is a candidate to verify
+// against, so a forgery is still a 401. The hub logs one line per ignored delivery, naming the
+// provider and the event and nothing from the body.
+//
+// It is for events the provider has decided, by name, never to turn into a record. An event it
+// merely does not understand is not ignored: it is stored and dead-letters in the worker, so an
+// operator sees it.
+type Ignorer interface {
+	WebhookSource
+	// Ignored reports whether body is an event this provider never stores, and names it. The
+	// name is a constant of the provider package, never text from the body, because it goes to
+	// a log line. It reads body and writes to nothing, it never panics, and it is cheap: it runs
+	// on every delivery, before anything is verified.
+	Ignored(body []byte) (event string, ok bool)
+}
+
 // URLSigner is the optional capability of a WebhookSource whose signature scheme covers
 // Request.URL: HubSpot v3 signs the method, the full public request URI, the body and a timestamp.
 // It is a marker and not a method that returns a bool, so that a scheme cannot say "no" by

@@ -10,6 +10,7 @@
 //   - provider.Degrader, unlike ClickUp. A Slack message event carries the channel the message
 //     is in, and the channel is all the scope is made of, so a record built from the body alone
 //     derives the same scope through the same function as a hydrated one (ADR 4, decision 7).
+//   - provider.Ignorer, for message_deleted, which carries the deleted text and is never stored.
 //   - NOT provider.URLSigner. Slack v0 signs a timestamp header and the body, and not the URL.
 //
 // # Everything here is hostile input

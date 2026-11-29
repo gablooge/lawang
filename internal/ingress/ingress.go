@@ -172,6 +172,10 @@ const (
 	Parked
 	// Unverified is the one thing that answers 401: no candidate's secret verified the bytes.
 	Unverified
+	// Ignored is a delivery of an event its provider never stores (provider.Ignorer), so nothing
+	// was written anywhere: 200. A provider must not retry it, and it is not a signature failure
+	// unless its signature failed, which is Unverified.
+	Ignored
 )
 
 // String names the verdict for a log line.
@@ -185,6 +189,8 @@ func (v Verdict) String() string {
 		return "parked"
 	case Unverified:
 		return "unverified"
+	case Ignored:
+		return "ignored"
 	default:
 		return "invalid"
 	}
@@ -195,7 +201,7 @@ func (v Verdict) status() int {
 	switch v {
 	case Stored:
 		return http.StatusAccepted
-	case Duplicate, Parked:
+	case Duplicate, Parked, Ignored:
 		return http.StatusOK
 	case Unverified:
 		return http.StatusUnauthorized

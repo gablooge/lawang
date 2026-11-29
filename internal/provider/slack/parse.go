@@ -33,6 +33,7 @@ const (
 	typeAppRateLimit  = "app_rate_limited"
 	typeMessage       = "message"
 	subtypeChanged    = "message_changed"
+	subtypeDeleted    = "message_deleted"
 	subtypeBotMessage = "bot_message"
 )
 
@@ -52,13 +53,13 @@ var content = map[string]bool{
 // ignored is every message subtype that is known and deliberately produces no record. Each of
 // them is Slack writing a line about the channel rather than somebody writing content, and a
 // workspace subscribed to the message events receives them whether it wants them or not, so
-// dead-lettering them would bury the dead letters that matter.
+// dead-lettering them would bury the dead letters that matter. They are stored like any delivery
+// and Parse turns them into no change.
 //
-// message_deleted is deliberately NOT here, and neither is any subtype nobody has looked at: the
-// set of what is ignored is closed, and everything outside it and outside content is a dead
-// letter. v0.1 produces no tombstone (ADR 4, decision 5), so a deletion cannot be delivered, and
-// a deleted message is exactly the event an operator may need to act on at a sink by hand, so it
-// is a visible dead letter and not a silent no-op (ADR 18, decision 6).
+// message_deleted is not here, because it is never stored at all: Ignored drops it at the hub,
+// before the outbox, since its body carries the deleted text (ADR 18, decision 6). Nor is any
+// subtype nobody has looked at: the set of what is ignored is closed, and everything outside it
+// and outside content is a dead letter.
 var ignored = map[string]bool{
 	"channel_join":      true,
 	"channel_leave":     true,
@@ -167,7 +168,8 @@ func (p *Provider) Parse(body []byte) ([]provider.Change, error) {
 	return []provider.Change{{
 		ExternalID: externalID(d.channel, d.subject.TS),
 		// Every change this package makes is an upsert. v0.1 sends no tombstone, and the one
-		// event that would be one (message_deleted) is refused.
+		// event that would be one (message_deleted) is dropped before it is stored (Ignored),
+		// and refused here if one was stored anyway.
 		Op: record.OpUpsert,
 		// The delivery's own bytes, cloned: the accept path's buffer is not this slice's to keep,
 		// and Hydrate and Degrade read the payload back.
@@ -264,6 +266,46 @@ func parseDelivery(body []byte) (d delivery, skip bool, err error) {
 		}
 	}
 	return delivery{team: env.TeamID, channel: ev.Channel, channelType: ev.ChannelType, subject: subject, newest: newest}, false, nil
+}
+
+// deletedMarker is the cheap discriminator Ignored looks for before it decodes anything.
+var deletedMarker = []byte(`"` + subtypeDeleted + `"`)
+
+// deletion is the part of a body Ignored reads: the envelope type and the event's type and
+// subtype, and nothing of the message.
+type deletion struct {
+	Type  string `json:"type"`
+	Event *struct {
+		Type    string `json:"type"`
+		Subtype string `json:"subtype"`
+	} `json:"event"`
+}
+
+// Ignored reports a message_deleted event, which this provider never stores
+// (provider.Ignorer). Slack sends one for every deletion in every conversation the app is in,
+// with no way to opt out, and its previous_message is the text that was deleted: keeping that
+// body would keep, in the outbox, exactly what its author removed. v0.1 produces no tombstone
+// (ADR 4, decision 5), so there is nothing to deliver either, and the maintainer decided on
+// 2026-11-29 that a deletion is ignored and counted rather than dead-lettered (ADR 18, decision
+// 6). The hub answers it 2xx, writes it nowhere, and logs one line that names the event and
+// nothing of the body.
+//
+// It runs on every delivery before anything is verified, so it is cheap first: a body without
+// the quoted word message_deleted is not one, and costs one search. Only a JSON object that is an
+// event_callback whose event is a message of exactly that subtype is ignored; a message whose
+// text quotes the word is stored as usual.
+func (p *Provider) Ignored(body []byte) (string, bool) {
+	if !bytes.Contains(body, deletedMarker) {
+		return "", false
+	}
+	var d deletion
+	if err := decode(body, &d); err != nil {
+		return "", false
+	}
+	if d.Type != typeEventCallback || d.Event == nil || d.Event.Type != typeMessage || d.Event.Subtype != subtypeDeleted {
+		return "", false
+	}
+	return subtypeDeleted, true
 }
 
 // externalID is a message's identity in the record format's namespaced form:

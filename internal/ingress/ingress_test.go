@@ -797,6 +797,7 @@ func TestTheVerdictDecidesTheStatus(t *testing.T) {
 		{ingress.Duplicate, http.StatusOK},
 		{ingress.Parked, http.StatusOK},
 		{ingress.Unverified, http.StatusUnauthorized},
+		{ingress.Ignored, http.StatusOK},
 	}
 	for _, c := range cases {
 		t.Run(c.verdict.String(), func(t *testing.T) {
@@ -1693,6 +1694,7 @@ func TestVerdictStringNamesEveryVerdict(t *testing.T) {
 		ingress.Duplicate:  "duplicate",
 		ingress.Parked:     "parked",
 		ingress.Unverified: "unverified",
+		ingress.Ignored:    "ignored",
 		ingress.Verdict(0): "invalid",
 		ingress.Verdict(9): "invalid",
 	}
