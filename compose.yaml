@@ -1,13 +1,17 @@
-# The local development stack: Postgres, the migrations, serve and the worker, on one machine with
-# nothing but Docker installed.
+# The local development stack: Postgres, the migrations, serve and the worker, a fake ClickUp and
+# the strict stub sink, on one machine with nothing but Docker installed.
 #
 #   make compose-env      once: writes .env with fresh passwords and a fresh vault key
-#   make compose-up       builds the image and starts the stack. It waits for Postgres to be
-#                         healthy and for migrate to finish, and for serve only to be running:
-#                         serve has no healthcheck (the image has no shell or HTTP client to run
-#                         one), and it binds its port a moment later, after the database
-#                         preflight. Retry the first request (deploy/compose/smoke.sh does).
+#   make compose-up       builds the images and starts the stack. It waits for Postgres to be
+#                         healthy and for migrate to finish, and for the rest only to be running:
+#                         no Lawang service has a healthcheck (the image has no shell or HTTP
+#                         client to run one), and serve binds its port a moment later, after the
+#                         database preflight. Retry the first request (deploy/compose/smoke.sh does).
 #   make compose-down     stops it; the database volume is kept
+#   make compose-smoke    checks a throwaway copy of the stack (deploy/compose/smoke.sh)
+#   make compose-acceptance
+#                         runs the M1 acceptance suite against a throwaway copy of the stack
+#                         (deploy/compose/acceptance.sh)
 #
 # No secret is written in this file. Every one of them is a variable that compose refuses to
 # start without (the ":?" form), and "make compose-env" generates them into .env, which git
@@ -22,22 +26,40 @@
 #   migrate   "lawang migrate", once, as the non-superuser role "lawang". It exits 0 when the
 #             schema is current, and serve and the worker wait for that.
 #   serve     the webhook edge, the /v1 operator API and /healthz, on 127.0.0.1 only. It registers
-#             ClickUp and calls api.clickup.com; pointing it at fake-clickup takes
-#             LAWANG_CLICKUP_API_URL and LAWANG_INSECURE_PROVIDER_APIS=true, with the registration
-#             endpoints added to the fake (backlog item B27, still open).
-#   worker    behind the "worker" profile: the command still exits "not built yet", because a
-#             drain needs a sink per tenant and nothing configures one yet.
+#             ClickUp's webhooks at fake-clickup, never at api.clickup.com (LAWANG_CLICKUP_API_URL,
+#             below), and tells the fake to post them to http://serve:8080/ingress/clickup.
+#   worker    the drain: it claims what serve stored, hydrates it from fake-clickup, and posts the
+#             records to the sink each tenant's operator configured (PUT /v1/sink, ADR 18).
 #   fake-clickup
-#             ClickUp's API as the acceptance suite fakes it, answered from the ClickUp
-#             fixtures, so that hydration needs no ClickUp account. Internal to the stack.
+#             ClickUp's API as the Go fakes answer it (internal/stackfakes): the registration
+#             endpoints of clickuptest, the two hydration endpoints of the acceptance suite's
+#             fakeClickUp answered from the ClickUp fixtures, and every call counted per account.
+#             Port 8080 is the API, as strict as the suite's fake; port 9090 is the control, where
+#             a test adds an account and reads the calls back. Neither is published.
+#   stub-sink the strict stub sink of internal/sink behind the http sink's wire protocol, on
+#             http://stub-sink:8080/records, with its control on 9090. Neither is published.
+#   acceptance
+#             behind the "acceptance" profile: the M1 acceptance suite, compiled from the working
+#             tree in a Go container on the stack's network (make compose-acceptance).
 #
 # The local vault is not a service. It is the vault_credentials table and LAWANG_VAULT_KEY, and
 # every Lawang service gets the same key from .env. That is the point of setting it here even in
 # development: a key generated per process (what LAWANG_ENV=development does without one) would
 # give serve and the worker different keys, and a credential one of them sealed could not be read
-# by the other. The stub sink is not a service either. It is the in-process strict sink of
-# internal/sink, and which sink a tenant's records go to is per-tenant configuration, which nothing
-# provides yet.
+# by the other.
+#
+# Connecting a tenant, inside the stack (deploy/compose/acceptance.sh does exactly this):
+#
+#   docker compose run --rm --no-deps -T serve operator issue t_demo     prints the operator token
+#   then, from serve's own network namespace, because "lawang connect" and "lawang sink" send the
+#   operator token over plain http only to a loopback address:
+#   docker run --rm --network container:<serve container> \
+#     -e LAWANG_API_URL=http://127.0.0.1:8080 -e LAWANG_OPERATOR_TOKEN -e LAWANG_CONNECT_TOKEN \
+#     lawang:dev connect clickup
+#   and the same with -e LAWANG_SINK_ENDPOINT=http://stub-sink:8080/records -e LAWANG_SINK_TOKEN
+#   and "sink". The values come from the calling shell's environment and are on no command line.
+#   The fake ClickUp knows a token, and the stub sink a sink token, once a test has added it on
+#   their control ports (internal/stackfakes says how).
 
 name: lawang
 
@@ -59,6 +81,16 @@ x-lawang: &lawang
     LAWANG_VAULT_KEY: ${LAWANG_VAULT_KEY:?run make compose-env first}
     LAWANG_LOG_FORMAT: ${LAWANG_LOG_FORMAT:-text}
     LAWANG_LOG_LEVEL: ${LAWANG_LOG_LEVEL:-info}
+    # This is a test stack, and these four are what make it one. Every ClickUp call goes to the
+    # fake, over plain http because the fake has no certificate, which is what
+    # LAWANG_INSECURE_PROVIDER_APIS says by name; serve and the worker both warn at start while it
+    # is set. The sink of every tenant here is the stub sink, over plain http for the same reason
+    # (LAWANG_INSECURE_SINKS). The public base URL is where the fake is told to post webhooks.
+    # A real deployment sets none of the three switches and its own public URL.
+    LAWANG_CLICKUP_API_URL: http://fake-clickup:8080
+    LAWANG_INSECURE_PROVIDER_APIS: "true"
+    LAWANG_INSECURE_SINKS: "true"
+    LAWANG_PUBLIC_BASE_URL: http://serve:8080
   # The binary writes nothing to disk and needs no privilege: a read-only root, no capabilities,
   # and no way to gain any. The user is the image's own non-root one, said again here so that a
   # rebuilt image without USER still does not run as root.
@@ -66,6 +98,16 @@ x-lawang: &lawang
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
+
+# What the two fakes share.
+x-fakes: &fakes
+  image: ${LAWANG_COMPOSE_FAKES_IMAGE:-lawang-fakes:dev}
+  pull_policy: never
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
 
 services:
   postgres:
@@ -129,30 +171,70 @@ services:
   worker:
     <<: *lawang
     command: ["worker"]
-    # The command still refuses to run, so it is left out of a plain "docker compose up", which
-    # would otherwise report a failed service every time. "--profile worker" starts it and shows
-    # the refusal. The item that wires the worker removes the profile and sets restart to
-    # unless-stopped.
-    profiles: [worker]
     depends_on:
       migrate:
         condition: service_completed_successfully
-    restart: "no"
+    restart: unless-stopped
 
-  # ClickUp's API as the acceptance suite fakes it, so that the stack needs no ClickUp account:
-  # deploy/compose/fake-clickup/default.conf says what it answers and what it refuses. A
-  # provider built with clickup.Options.BaseURL http://fake-clickup:8080 hydrates from it. No
-  # port is published, so nothing outside the stack can reach it or pass for it.
+  # The fake ClickUp and the stub sink: one image, internal/stackfakes, built from
+  # deploy/compose/fakes.Dockerfile and never pulled. No port is published, so nothing outside the
+  # stack can reach either, or pass for ClickUp or for a sink. Hardened like the Lawang services.
   fake-clickup:
-    image: nginxinc/nginx-unprivileged:1.30.6-alpine3.24
+    <<: *fakes
+    build:
+      context: .
+      dockerfile: deploy/compose/fakes.Dockerfile
+    pull_policy: build
+    command: ["clickup", "/fixtures"]
+
+  stub-sink:
+    <<: *fakes
+    command: ["sink"]
+    depends_on:
+      fake-clickup:
+        # fake-clickup builds the image this one runs.
+        condition: service_started
+
+  # The M1 acceptance suite against this stack (make compose-acceptance), from a Go container on
+  # the stack's network. The suite is test code, and the Lawang image carries none
+  # (.dockerignore), so the working tree is mounted read-only instead, and everything the Go
+  # toolchain writes goes to a tmpfs. It needs the network to download the modules once per run.
+  #
+  # It reaches serve, fake-clickup and stub-sink by name, and Postgres twice: as the application
+  # role, and as the superuser, which is how the in-process suite reads every table too, so that
+  # row-level security cannot hide a row from an assertion that says there is none.
+  acceptance:
+    image: golang:1.26.11-alpine
+    pull_policy: missing
+    profiles: [acceptance]
+    working_dir: /src
     volumes:
-      - ./deploy/compose/fake-clickup/default.conf:/etc/nginx/conf.d/default.conf:ro
-      - ./internal/provider/clickup/testdata:/fixtures:ro
+      - .:/src:ro
+    environment:
+      CGO_ENABLED: "0"
+      GOFLAGS: -buildvcs=false
+      GOCACHE: /tmp/go/cache
+      GOMODCACHE: /tmp/go/mod
+      GOPATH: /tmp/go
+      HOME: /tmp
+      LAWANG_COMPOSE_ACCEPTANCE: "1"
+      LAWANG_ACCEPTANCE_DATABASE_URL: postgres://lawang:${LAWANG_COMPOSE_DB_PASSWORD:?run make compose-env first}@postgres:5432/lawang?sslmode=disable
+      LAWANG_ACCEPTANCE_ADMIN_URL: postgres://postgres:${LAWANG_COMPOSE_POSTGRES_PASSWORD:?run make compose-env first}@postgres:5432/lawang?sslmode=disable
+    command: ["go", "test", "-tags", "compose", "-count=1", "-v", "-timeout", "15m", "-run", "TestCompose", "./internal/acceptance/"]
+    user: "65532:65532"
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs:
+      - /tmp:exec,mode=1777,size=2g
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    restart: unless-stopped
+    depends_on:
+      serve:
+        condition: service_started
+      worker:
+        condition: service_started
+      stub-sink:
+        condition: service_started
+    restart: "no"
 
 secrets:
   postgres_password:

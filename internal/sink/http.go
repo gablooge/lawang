@@ -228,6 +228,13 @@ func NewHTTP(cfg HTTPConfig) (*HTTP, error) {
 	}, nil
 }
 
+// CloseIdleConnections closes the connections this sink keeps open to its receiver and is not
+// using. It is for whoever replaces a sink, such as a factory whose tenant's configuration has
+// changed: neither Sink nor HTTP has a Close, and a sink that is dropped without this keeps up to
+// maxIdleConnsPerHost sockets open until the transport's idle timeout (internal/worker, Sinks). A
+// delivery still in flight is not affected, and the sink stays usable.
+func (h *HTTP) CloseIdleConnections() { h.client.CloseIdleConnections() }
+
 // maxIdleConnsPerHost is how many idle connections one sink keeps to its own receiver.
 //
 // A sink talks to one host, and the drain delivers from a pool of goroutines, so the number that

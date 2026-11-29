@@ -7,7 +7,8 @@
 # It runs under its own project name, its own image tag, its own loopback ports and its own
 # freshly generated secrets, so it never touches the stack "make compose-up" runs. It needs
 # Docker and a POSIX shell, and nothing else: every HTTP check runs inside the stack's own
-# network, from the fake ClickUp container, which carries busybox wget.
+# network, from the Postgres container, which carries busybox wget (the Lawang image and the
+# fakes are distroless and carry no client at all).
 set -eu
 
 version=${1:-smoke}
@@ -17,11 +18,12 @@ root=$(cd "$here/../.." && pwd)
 # Compose lets the calling shell's variables win over the env file, so a value exported in this
 # shell would leak into the throwaway stack and could make check 1 pass for the wrong reason.
 unset LAWANG_ENV LAWANG_VAULT_KEY LAWANG_COMPOSE_DB_PASSWORD LAWANG_COMPOSE_POSTGRES_PASSWORD \
-	LAWANG_COMPOSE_IMAGE LAWANG_COMPOSE_HTTP_PORT LAWANG_VERSION \
+	LAWANG_COMPOSE_IMAGE LAWANG_COMPOSE_FAKES_IMAGE LAWANG_COMPOSE_HTTP_PORT LAWANG_VERSION \
 	LAWANG_LOG_FORMAT LAWANG_LOG_LEVEL
 
 project=lawang-smoke
 image=lawang:smoke
+fakes=lawang-fakes:smoke
 tmp=$(mktemp -d)
 envfile="$tmp/env"
 
@@ -79,14 +81,16 @@ if sh "$here/gen-env.sh" "$envfile" 2>/dev/null; then
 fi
 {
 	echo "LAWANG_COMPOSE_IMAGE=$image"
+	echo "LAWANG_COMPOSE_FAKES_IMAGE=$fakes"
 	echo "LAWANG_VERSION=$version"
 	echo "LAWANG_COMPOSE_HTTP_PORT=${LAWANG_SMOKE_HTTP_PORT:-18080}"
 } >>"$envfile"
 pass "gen-env.sh writes an owner-only file and will not overwrite it"
 
-# 3. The stack comes up: Postgres healthy, the migrations applied, serve and the fake API running.
+# 3. The stack comes up: Postgres healthy, the migrations applied, serve, the worker and the two
+# fakes running.
 dc up --build --detach --wait --quiet-pull >/dev/null 2>&1 || fail "docker compose up did not come up"
-pass "docker compose up: postgres, migrate, serve and fake-clickup"
+pass "docker compose up: postgres, migrate, serve, worker, fake-clickup and stub-sink"
 
 # 4. The image: the version from the linker, a non-root user, and a static binary. The final
 # stage is distroless "static", which has no libc, so a binary that runs there links none.
@@ -134,7 +138,7 @@ pass "migrate exited 0 and the $tables tables belong to the ordinary role lawang
 
 # 7. serve answers /healthz inside the stack, and is published on loopback only.
 probe() {
-	dc exec -T fake-clickup wget -q -S -O - "$@" 2>&1 || true
+	dc exec -T postgres wget -q -S -T 5 -O - "$@" 2>&1 || true
 }
 # answers200 NEEDLE ARGS...: a 200 whose body holds NEEDLE. wget -S writes the status line to
 # stderr and the body to stdout, and the two can arrive in either order, so they are matched
@@ -173,9 +177,31 @@ case $(probe http://serve:8080/v1/health) in
 esac
 pass "the /v1 operator API is mounted and refuses a request with no credential"
 
-# 8. The fake ClickUp API answers the fixtures and refuses what the real one refuses.
+# 7c. The worker is wired: it is running, and it says it is draining, which it does only once the
+# database, the vault, the provider registry and the drain have all been built.
+tries=0
+until dc logs --no-color worker 2>/dev/null | grep -q "msg=draining"; do
+	tries=$((tries + 1))
+	[ "$tries" -lt 30 ] || fail "the worker never started draining"
+	sleep 0.5
+done
+[ "$(docker inspect --format '{{.State.Running}}' "$(dc ps --quiet worker)")" = true ] ||
+	fail "the worker is not running"
+[ "$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$(dc ps --quiet worker)")" = unless-stopped ] ||
+	fail "the worker's restart policy is not unless-stopped"
+dc logs --no-color worker serve | grep -q "LAWANG_INSECURE_SINKS is true" ||
+	fail "the stack runs with LAWANG_INSECURE_SINKS and nothing warned about it"
+pass "the worker is draining, restarts unless stopped, and the insecure switches are announced"
+
+# 8. The fake ClickUp API answers the fixtures to an account it holds, and refuses what the real
+# one refuses. The account is added on the control port, which is not published either.
 task=/api/v2/task/86a1b2
 auth="Authorization: a-token-of-this-check"
+case $(probe --header "Content-Type: application/json" \
+	--post-data '{"name":"smoke","token":"a-token-of-this-check","teams":["900"]}' http://fake-clickup:9090/accounts) in
+*"HTTP/1.1 204"*) ;;
+*) fail "the fake ClickUp's control did not take an account" ;;
+esac
 # "team_id" is in the task document and not in the comments one, so a swapped alias is caught.
 answers200 '"team_id"' --header "$auth" "http://fake-clickup:8080$task" ||
 	fail "the fake ClickUp API did not answer the fixture task"
@@ -184,6 +210,10 @@ answers200 '"comments"' --header "$auth" "http://fake-clickup:8080$task/comment"
 case $(probe "http://fake-clickup:8080$task") in
 *"HTTP/1.1 401"*) ;;
 *) fail "the fake ClickUp API answered a request with no Authorization header" ;;
+esac
+case $(probe --header "Authorization: a-token-nobody-added" "http://fake-clickup:8080$task") in
+*"HTTP/1.1 401"*) ;;
+*) fail "the fake ClickUp API answered a token no account holds" ;;
 esac
 # Near misses as well as another task: fakeClickUp in the acceptance harness switches on the exact
 # path, so a provider that built a wrong path with the right prefix must not be shown hydrating.
@@ -199,7 +229,25 @@ case $(probe --header "$auth" --post-data '{}' "http://fake-clickup:8080$task") 
 *"HTTP/1.1 405"*) ;;
 *) fail "the fake ClickUp API answered a POST" ;;
 esac
-pass "the fake ClickUp API answers the fixtures and refuses no token (401), another task or a near-miss path (404) and a POST (405)"
+# It counted the account's calls, which is what the M1 suite reads.
+answers200 '"GET /api/v2/task/86a1b2"' http://fake-clickup:9090/accounts/smoke/calls ||
+	fail "the fake ClickUp's control did not count the account's calls"
+for service in fake-clickup stub-sink; do
+	for port in 8080 9090; do
+		p=$(dc port "$service" "$port" 2>/dev/null || true)
+		case $p in
+		*:[1-9]*) fail "$service publishes $port on $p; nothing outside the stack should reach it" ;;
+		esac
+	done
+done
+pass "the fake ClickUp API answers the fixtures and refuses no token or an unknown one (401), another task or a near-miss path (404) and a POST (405), counts each account's calls, and neither fake is published"
+
+# 8b. The stub sink refuses a request that does not carry a tenant's token, as a receiver must.
+case $(probe --header "Content-Type: application/json" --post-data '{"v":1,"records":[]}' http://stub-sink:8080/records) in
+*"HTTP/1.1 401"*) ;;
+*) fail "the stub sink took a request with no token" ;;
+esac
+pass "the stub sink refuses a request with no token (401)"
 
 # 9. The hardening compose.yaml claims, on the containers that actually ran: a read-only root, every
 # capability dropped, no way to gain privileges, and for the Lawang services the uid 65532.
@@ -222,17 +270,22 @@ hardened() {
 	[ "$(docker inspect --format '{{len .HostConfig.CapAdd}}' "$id")" = 0 ] ||
 		fail "the $service container adds capabilities back"
 }
-for service in migrate serve fake-clickup; do
+for service in migrate serve worker fake-clickup stub-sink; do
 	hardened "$service"
 done
 
 # What the running processes are actually left with, read from the kernel: /proc/1/status of the
-# container, from a throwaway container that shares its PID namespace (serve's image has no cat,
-# and migrate has already exited). Every capability set must be empty, the bounding set included,
-# and no_new_privs must be on.
-for service in serve fake-clickup; do
+# container, from a throwaway container that shares its PID namespace (the Lawang image and the
+# fakes have no cat, and migrate has already exited). The helper runs the image the stack's
+# Postgres is running, read from that container rather than written here again, and it is itself
+# held to everything it checks: no capability, no privilege to gain, no network, a read-only root.
+# Every capability set must be empty, the bounding set included, and no_new_privs must be on.
+helper=$(docker inspect --format '{{.Config.Image}}' "$(dc ps --quiet postgres)")
+[ -n "$helper" ] || fail "cannot read the image the Postgres container runs"
+for service in serve worker fake-clickup stub-sink; do
 	status=$(docker run --rm --pid "container:$(dc ps --quiet "$service")" --entrypoint cat \
-		nginxinc/nginx-unprivileged:1.30.6-alpine3.24 /proc/1/status)
+		--cap-drop ALL --security-opt no-new-privileges --network none --read-only --user 65532:65532 \
+		"$helper" /proc/1/status)
 	for field in CapInh CapPrm CapEff CapBnd CapAmb; do
 		value=$(printf '%s\n' "$status" | sed -n "s/^$field:[[:space:]]*//p")
 		[ "$value" = 0000000000000000 ] ||
@@ -241,10 +294,10 @@ for service in serve fake-clickup; do
 	[ "$(printf '%s\n' "$status" | sed -n 's/^NoNewPrivs:[[:space:]]*//p')" = 1 ] ||
 		fail "the $service process does not have no_new_privs set"
 done
-for service in migrate serve; do
+for service in migrate serve worker fake-clickup stub-sink; do
 	cu=$(docker inspect --format '{{.Config.User}}' "$(dc ps --all --quiet "$service")")
 	[ "$cu" = "65532:65532" ] || fail "the $service container runs as '$cu', not 65532:65532"
 done
-pass "migrate, serve and fake-clickup run read-only, unprivileged, with no capability added back and no-new-privileges, serve and fake-clickup hold empty capability sets (bounding included), and migrate and serve run as 65532"
+pass "migrate, serve, worker, fake-clickup and stub-sink run read-only, unprivileged, as 65532, with no capability added back and no-new-privileges, and the running ones hold empty capability sets (bounding included)"
 
 echo "smoke: all checks passed"

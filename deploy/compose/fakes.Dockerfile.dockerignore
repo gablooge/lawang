@@ -1,0 +1,16 @@
+# The build context of deploy/compose/fakes.Dockerfile, as an allow-list for the reason the root
+# .dockerignore gives: the working tree is where .env, with the stack's secrets, lives.
+*
+
+!go.mod
+!go.sum
+!internal/
+!migrations/
+
+# Tests are not part of the binary.
+**/*_test.go
+**/testdata/
+
+# The two fixtures the fake ClickUp answers from, and nothing else of the test data.
+!internal/provider/clickup/testdata/api_task.json
+!internal/provider/clickup/testdata/api_comments.json

@@ -569,18 +569,61 @@ func TestListenErrorKeepsOnlyTheClassification(t *testing.T) {
 	}
 }
 
-func TestRunStubbedRolesExitNonZero(t *testing.T) {
-	dev := func(k string) string {
-		if k == "LAWANG_ENV" {
-			return "development"
+// TestTheWorkerDrainsUntilItIsStopped. Until B27 the command exited "not built yet". It now starts
+// against a migrated database, drains, and on SIGINT or SIGTERM (a cancelled context here) lets
+// what is in flight finish and exits 0, which is what compose's restart policy and a clean
+// "docker compose down" rely on. With LAWANG_INSECURE_SINKS set it says so at start.
+func TestTheWorkerDrainsUntilItIsStopped(t *testing.T) {
+	tdb := testdb.New(t)
+	if code, printed := runMigrate(t, tdb.URL); code != 0 {
+		t.Fatalf("migrate: exit = %d: %s", code, printed)
+	}
+	getenv := func(k string) string {
+		switch k {
+		case "LAWANG_DATABASE_URL":
+			return tdb.URL
+		case "LAWANG_VAULT_KEY":
+			return testVaultKey
+		case "LAWANG_LOG_FORMAT":
+			return "text"
+		case "LAWANG_INSECURE_SINKS":
+			return "true"
 		}
 		return ""
 	}
-	for _, cmd := range []string{"worker"} {
-		var out, errOut bytes.Buffer
-		if code := run(context.Background(), []string{cmd}, dev, &out, &errOut); code != 1 {
-			t.Errorf("%s: exit = %d, want 1", cmd, code)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out lockedBuffer
+	errOut := &lockedBuffer{}
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, []string{"worker"}, getenv, &out, errOut) }()
+
+	deadline := time.Now().Add(30 * time.Second)
+	for !strings.Contains(errOut.String(), `msg=draining`) {
+		select {
+		case code := <-done:
+			t.Fatalf("the worker exited %d before it started draining: %s", code, errOut.String())
+		default:
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the worker never started draining: %s", errOut.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(errOut.String(), "LAWANG_INSECURE_SINKS is true") {
+		t.Errorf("the worker did not warn that LAWANG_INSECURE_SINKS is set: %s", errOut.String())
+	}
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("exit = %d after a clean stop, want 0: %s", code, errOut.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the worker did not stop after its context was cancelled")
+	}
+	if !strings.Contains(errOut.String(), `msg="drain stopped"`) {
+		t.Errorf("the worker did not say it stopped: %s", errOut.String())
 	}
 }
 

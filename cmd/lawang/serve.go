@@ -47,15 +47,10 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		return err
 	}
 
-	// Every provider this binary serves, known at compile time and never changed afterwards.
-	//
-	// The drain is not wired yet ("lawang worker" is not built), so a delivery accepted here waits
-	// in the outbox until it is: that is what the outbox is for.
-	cu, err := newClickUp(cfg, v, logger)
-	if err != nil {
-		return err
-	}
-	reg, err := provider.NewRegistry(cu)
+	// Every provider this binary serves, known at compile time and never changed afterwards, and
+	// the same list the worker builds. A delivery accepted here waits in the outbox until a
+	// worker drains it.
+	reg, err := newRegistry(cfg, v, logger)
 	if err != nil {
 		return err
 	}
@@ -63,7 +58,8 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	ops, err := operator.New(operator.Options{DB: db, Registry: reg, Vault: v, Logger: logger})
+	warnInsecureSinks(cfg, logger)
+	ops, err := operator.New(operator.Options{DB: db, Registry: reg, Vault: v, Logger: logger, InsecureSinks: cfg.InsecureSinks})
 	if err != nil {
 		return err
 	}

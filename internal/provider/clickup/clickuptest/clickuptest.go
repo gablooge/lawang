@@ -6,6 +6,10 @@
 // on purpose, one thing ClickUp does not document refusing: a second webhook on one workspace
 // pointing at an endpoint that already has one. That is the duplicate a registrar that does not
 // update in place would make, and a fake that accepted it would let such a registrar pass.
+//
+// It can hold more than one account (AddAccount), the way one ClickUp holds every tenant's: each
+// token sees its own workspaces, and a webhook is updated or deleted only with the token that
+// created it. Webhook ids and the duplicate rule span every account, as they do at ClickUp.
 package clickuptest
 
 import (
@@ -26,13 +30,18 @@ type Webhook struct {
 	// Secret is what the fake signs nothing with and hands back on create and update, the way
 	// ClickUp does: a test signs a delivery with it. It is made up per webhook.
 	Secret string //nolint:gosec // G117: a fake's secret, see above
+
+	// owner is the token that created it, the only one that may update or delete it.
+	owner string
 }
 
 // Server is the fake. Build it with New and serve it with httptest.NewServer.
 type Server struct {
-	token string
-	teams []string
-	mux   *http.ServeMux
+	// token is the account New was given, which SetTeams changes; accounts holds the workspaces
+	// every token the fake accepts can see, that one included.
+	token    string
+	accounts map[string][]string
+	mux      *http.ServeMux
 
 	mu       sync.Mutex
 	next     int
@@ -46,7 +55,7 @@ type Server struct {
 func New(token string, teams ...string) *Server {
 	s := &Server{
 		token:    token,
-		teams:    slices.Clone(teams),
+		accounts: map[string][]string{token: slices.Clone(teams)},
 		webhooks: map[string]Webhook{},
 		refuse:   map[string]int{},
 		mux:      http.NewServeMux(),
@@ -70,7 +79,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if hook != nil {
 		hook(key)
 	}
-	if r.Header.Get("Authorization") != s.token || len(r.Header.Values("Authorization")) != 1 {
+	s.mu.Lock()
+	_, known := s.accounts[r.Header.Get("Authorization")]
+	s.mu.Unlock()
+	if !known || len(r.Header.Values("Authorization")) != 1 {
 		http.Error(w, `{"err":"Token invalid","ECODE":"OAUTH_025"}`, http.StatusUnauthorized)
 		return
 	}
@@ -103,11 +115,23 @@ func (s *Server) Allow(method, path string) {
 	delete(s.refuse, method+" "+path)
 }
 
-// SetTeams replaces the workspaces the token can see.
+// SetTeams replaces the workspaces the token New was given can see.
 func (s *Server) SetTeams(teams ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.teams = slices.Clone(teams)
+	s.accounts[s.token] = slices.Clone(teams)
+}
+
+// AddAccount makes the fake accept token as well, seeing teams, the way a second tenant's token is
+// another account at the same ClickUp. Adding a token again replaces its workspaces. An empty
+// token is ignored: a request without an Authorization header is refused whatever is added.
+func (s *Server) AddAccount(token string, teams ...string) {
+	if token == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.accounts[token] = slices.Clone(teams)
 }
 
 // Forget deletes a webhook on ClickUp's side, the way a user deleting it in ClickUp would.
@@ -155,7 +179,7 @@ func (s *Server) Count(method, prefix string) int {
 	return n
 }
 
-func (s *Server) listTeams(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	type team struct {
 		ID   string `json:"id"`
@@ -164,7 +188,7 @@ func (s *Server) listTeams(w http.ResponseWriter, _ *http.Request) {
 	out := struct {
 		Teams []team `json:"teams"`
 	}{Teams: []team{}}
-	for _, t := range s.teams {
+	for _, t := range s.accounts[r.Header.Get("Authorization")] {
 		out.Teams = append(out.Teams, team{ID: t, Name: "Workspace " + t})
 	}
 	s.mu.Unlock()
@@ -200,7 +224,8 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !slices.Contains(s.teams, team) {
+	token := r.Header.Get("Authorization")
+	if !slices.Contains(s.accounts[token], team) {
 		http.Error(w, `{"err":"Team not authorized","ECODE":"OAUTH_027"}`, http.StatusUnauthorized)
 		return
 	}
@@ -217,6 +242,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		Endpoint: b.Endpoint,
 		Events:   b.Events,
 		Secret:   newSecret(),
+		owner:    token,
 	}
 	s.webhooks[wh.ID] = wh
 	writeWebhook(w, wh)
@@ -235,7 +261,7 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	wh, found := s.webhooks[id]
-	if !found {
+	if !found || wh.owner != r.Header.Get("Authorization") {
 		http.Error(w, `{"err":"Webhook not found"}`, http.StatusNotFound)
 		return
 	}
@@ -248,7 +274,7 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, found := s.webhooks[id]; !found {
+	if wh, found := s.webhooks[id]; !found || wh.owner != r.Header.Get("Authorization") {
 		http.Error(w, `{"err":"Webhook not found"}`, http.StatusNotFound)
 		return
 	}
