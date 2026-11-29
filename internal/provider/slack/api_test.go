@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gablooge/lawang/internal/provider"
 	"github.com/gablooge/lawang/internal/provider/slack"
 	"github.com/gablooge/lawang/internal/tenancy"
 )
@@ -97,7 +99,7 @@ func TestHydrateRefuses(t *testing.T) {
 		{"Slack's own rate limit, as a status", func(f *fakeAPI) { f.status = http.StatusTooManyRequests }, nil, slack.ErrRateLimited},
 		{"Slack's own rate limit, as an error code", func(f *fakeAPI) { f.usersBody = []byte(`{"ok":false,"error":"ratelimited"}`) }, nil, slack.ErrRateLimited},
 		{"a server error", func(f *fakeAPI) { f.status = http.StatusBadGateway }, nil, slack.ErrAPI},
-		{"a redirect", func(f *fakeAPI) { f.status = http.StatusFound }, nil, slack.ErrAPI},
+		{"a redirect with no Location", func(f *fakeAPI) { f.status = http.StatusFound }, nil, slack.ErrAPI},
 		{"an answer that is not JSON", func(f *fakeAPI) { f.usersBody = []byte(`<html>`) }, nil, slack.ErrAPI},
 		{"an answer of the wrong shape", func(f *fakeAPI) { f.usersBody = []byte(`{"ok":true,"user":"U0PLACEBEN"}`) }, nil, slack.ErrAPI},
 		// A whole, valid answer one byte over the bound. Truncating it would make it invalid JSON
@@ -204,8 +206,14 @@ func TestTheRateLimiterRefusesAboveItsCapacity(t *testing.T) {
 			t.Fatalf("hydration %d within the burst: %v", i, err)
 		}
 	}
-	if _, err := p.Hydrate(context.Background(), testTenant, c); !errors.Is(err, slack.ErrRateLimited) {
+	_, err := p.Hydrate(context.Background(), testTenant, c)
+	if !errors.Is(err, slack.ErrRateLimited) {
 		t.Fatalf("the third hydration in one instant: %v, want ErrRateLimited", err)
+	}
+	// The pipeline tells a rate limit from every other hydration failure by the provider's
+	// sentinel, and retries it instead of degrading it.
+	if !errors.Is(err, provider.ErrRateLimited) {
+		t.Fatalf("the refusal %v does not wrap provider.ErrRateLimited", err)
 	}
 	if n := len(api.seen()); n != 2 {
 		t.Fatalf("Slack saw %d requests, want the 2 the limiter allowed", n)
@@ -215,6 +223,103 @@ func TestTheRateLimiterRefusesAboveItsCapacity(t *testing.T) {
 	mu.Unlock()
 	if _, err := p.Hydrate(context.Background(), testTenant, c); err != nil {
 		t.Fatalf("a second later: %v", err)
+	}
+}
+
+// Slack's limits are per workspace, so the limiter is too: a workspace that has spent its burst
+// does not hold back another workspace's hydration.
+func TestTheRateLimiterIsPerWorkspace(t *testing.T) {
+	frozen := signedAt
+	p, api := newHydrating(t, func(o *slack.Options) {
+		o.PerMinute, o.Burst, o.Now = 60, 1, func() time.Time { return frozen }
+	})
+	body := fixture(t, "webhook_message_channel.json")
+	first := parseOne(t, p, body)
+	other := parseOne(t, p, bytes.ReplaceAll(body, []byte("T0PLACEHOLD"), []byte("T0PLACEOTHER")))
+	if _, err := p.Hydrate(context.Background(), testTenant, first); err != nil {
+		t.Fatalf("the first workspace's first hydration: %v", err)
+	}
+	if _, err := p.Hydrate(context.Background(), testTenant, first); !errors.Is(err, slack.ErrRateLimited) {
+		t.Fatalf("the first workspace's second hydration: %v, want ErrRateLimited", err)
+	}
+	if _, err := p.Hydrate(context.Background(), testTenant, other); err != nil {
+		t.Fatalf("another workspace was held back by the first one's limit: %v", err)
+	}
+	if n := len(api.seen()); n != 2 {
+		t.Fatalf("Slack saw %d requests, want 2", n)
+	}
+}
+
+// Every way Slack itself says "rate limited" is the provider's sentinel too, and nothing else is.
+func TestOnlyARateLimitIsReportedAsOne(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		setup   func(*fakeAPI)
+		limited bool
+	}{
+		{"429", func(f *fakeAPI) { f.status = http.StatusTooManyRequests }, true},
+		{"ratelimited", func(f *fakeAPI) { f.usersBody = []byte(`{"ok":false,"error":"ratelimited"}`) }, true},
+		{"a server error", func(f *fakeAPI) { f.status = http.StatusBadGateway }, false},
+		{"another code", func(f *fakeAPI) { f.usersBody = []byte(`{"ok":false,"error":"invalid_auth"}`) }, false},
+		{"a user Slack does not have", func(f *fakeAPI) { f.usersBody = []byte(`{"ok":false,"error":"user_not_found"}`) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, api := newHydrating(t)
+			api.set(tc.setup)
+			_, err := p.Hydrate(context.Background(), testTenant, parseOne(t, p, fixture(t, "webhook_message_channel.json")))
+			if err == nil {
+				t.Fatal("Hydrate succeeded")
+			}
+			if got := errors.Is(err, provider.ErrRateLimited); got != tc.limited {
+				t.Fatalf("errors.Is(%v, provider.ErrRateLimited) = %v, want %v", err, got, tc.limited)
+			}
+		})
+	}
+}
+
+// The default client does not follow a redirect. Go's client keeps the Authorization header on a
+// redirect to the same host, so a followed 302 would send the tenant's bot token to wherever the
+// Location points, and the error would describe the second hop instead of the 302.
+func TestHydrateDoesNotFollowARedirect(t *testing.T) {
+	users := fixture(t, "api_users_info.json")
+	var mu sync.Mutex
+	var paths, auth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		auth = append(auth, r.Header.Get("Authorization"))
+		mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/moved") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(users) // where a followed redirect would land, and must not
+			return
+		}
+		w.Header().Set("Location", "/moved")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	// No HTTPClient: the package's own default client is what is under test.
+	p, err := slack.New(slack.Options{Tokens: fixedToken("xoxb-placeholder"), BaseURL: srv.URL + "/api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.Hydrate(context.Background(), testTenant, parseOne(t, p, fixture(t, "webhook_message_channel.json")))
+	if !errors.Is(err, slack.ErrAPI) {
+		t.Fatalf("Hydrate: %v, want ErrAPI: a redirect is an answer this package reports, not one it follows", err)
+	}
+	if !strings.Contains(err.Error(), "302") {
+		t.Errorf("the error does not name the status an operator has to act on: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i, path := range paths {
+		if strings.HasSuffix(path, "/moved") && auth[i] != "" {
+			t.Errorf("the bot token was sent to the redirect target")
+		}
+	}
+	if len(paths) != 1 {
+		t.Fatalf("the redirect was followed: the server saw %v, want one request", paths)
 	}
 }
 

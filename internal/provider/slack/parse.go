@@ -119,6 +119,7 @@ type event struct {
 // delivery is what parseDelivery has checked: the channel, the message the change is about, and
 // the newest Slack time the delivery reports, which becomes the version.
 type delivery struct {
+	team        string // the workspace, whose rate limit hydration spends
 	channel     string
 	channelType string // as the body says; empty when it says nothing
 	subject     message
@@ -262,7 +263,7 @@ func parseDelivery(body []byte) (d delivery, skip bool, err error) {
 			newest = ts
 		}
 	}
-	return delivery{channel: ev.Channel, channelType: ev.ChannelType, subject: subject, newest: newest}, false, nil
+	return delivery{team: env.TeamID, channel: ev.Channel, channelType: ev.ChannelType, subject: subject, newest: newest}, false, nil
 }
 
 // externalID is a message's identity in the record format's namespaced form:

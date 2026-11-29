@@ -9,17 +9,21 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/gablooge/lawang/internal/provider"
+	"github.com/gablooge/lawang/internal/provider/ratelimit"
 )
 
 // DefaultBaseURL is where Slack's Web API is. A test points a Provider at a fake server instead.
 const DefaultBaseURL = "https://slack.com/api"
 
-// DefaultPerMinute is what the rate limiter allows. It is the floor of Slack's Tier 3, which is
-// what conversations.info is in (users.info is Tier 4, which is higher), so a deployment that
-// leaves it alone stays inside both for hydration traffic alone
-// (https://docs.slack.dev/apis/web-api/rate-limits/).
+// DefaultPerMinute is what the rate limiter allows each workspace. Slack's limits are per method,
+// per workspace, per app (https://docs.slack.dev/apis/web-api/rate-limits/), so the limiter keeps
+// one bucket per team id (internal/provider/ratelimit.Keyed) and one workspace's traffic never
+// spends another's. Fifty is the floor of Slack's Tier 3, which is what conversations.info is in
+// (users.info is Tier 4, which is higher), and the bucket covers both methods together, so a
+// deployment that leaves it alone stays inside both for each workspace's hydration traffic.
 //
 // Neither method is one of the two Slack restricted in 2025 for commercially distributed apps
 // outside the Marketplace (conversations.history and conversations.replies, issue #38), and this
@@ -39,9 +43,11 @@ const DefaultTimeout = 30 * time.Second
 const maxResponseBytes = 1 << 20
 
 // ErrRateLimited reports a request that was not made, or not answered, because of a rate limit:
-// this package's own limiter would not make it, or Slack answered 429. It is not a dead letter:
-// the delivery goes back on the retry ladder, which is what paces the drain.
-var ErrRateLimited = errors.New("slack: rate limited")
+// this package's own limiter would not make it, or Slack answered 429 or ok false with
+// "ratelimited". It wraps provider.ErrRateLimited, so internal/pipeline neither dead-letters it
+// nor degrades it: the delivery goes back on the retry ladder, which is what paces the drain, and
+// is hydrated, with its author's name, once the workspace's limit allows.
+var ErrRateLimited = fmt.Errorf("slack: rate limited: %w", provider.ErrRateLimited)
 
 // ErrAPI reports a call to Slack that did not come back with what was asked for. Its message
 // carries the status, Slack's error code when it is one of the short codes Slack documents, and
@@ -63,12 +69,13 @@ var notFound = map[string]bool{
 	"channel_not_found": true,
 }
 
-// api is the direct Slack client: one HTTP client, one rate limiter and the base URL.
+// api is the direct Slack client: one HTTP client, one rate limiter keyed by workspace, and the
+// base URL.
 type api struct {
 	base    string
 	client  *http.Client
 	tokens  Tokens
-	limiter *limiter
+	limiter *ratelimit.Keyed
 }
 
 func newAPI(opts Options) (*api, error) {
@@ -106,9 +113,9 @@ func newAPI(opts Options) (*api, error) {
 	if burst == 0 {
 		burst = DefaultBurst
 	}
-	lim, err := newLimiter(perMinute, burst, opts.Now)
+	lim, err := ratelimit.NewKeyed(perMinute, burst, opts.Now)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("slack: PerMinute and Burst: %w", err)
 	}
 	return &api{base: base, client: client, tokens: opts.Tokens, limiter: lim}, nil
 }
@@ -120,12 +127,18 @@ type answer struct {
 	Error string `json:"error"`
 }
 
-// call makes one GET request to a Web API method and decodes its body into out.
+// call makes one GET request to a Web API method on behalf of one workspace, and decodes its
+// body into out.
+//
+// team is the workspace the request spends the allowance of: Slack counts a bot token's calls
+// against the workspace it was issued in. It is the delivery's team id, which parseDelivery held
+// to validID. The limiter refuses rather than waits, because hydration runs on a drain goroutine
+// holding a claimed row on a lease (internal/provider/ratelimit says why).
 //
 // method is a constant of this package and query comes from url.Values, so nothing a delivery
 // carries can reach the URL as anything but one parameter value.
-func (a *api) call(ctx context.Context, token, method string, query url.Values, out any) error {
-	if !a.limiter.allow() {
+func (a *api) call(ctx context.Context, team, token, method string, query url.Values, out any) error {
+	if !a.limiter.Allow(team) {
 		return ErrRateLimited
 	}
 	u := a.base + "/" + method + "?" + query.Encode()
@@ -213,66 +226,20 @@ func errorCode(s string) bool {
 }
 
 // user fetches one user (https://docs.slack.dev/reference/methods/users.info/).
-func (a *api) user(ctx context.Context, token, userID string) (user, error) {
+func (a *api) user(ctx context.Context, team, token, userID string) (user, error) {
 	var out struct {
 		User user `json:"user"`
 	}
-	err := a.call(ctx, token, "users.info", url.Values{"user": {userID}}, &out)
+	err := a.call(ctx, team, token, "users.info", url.Values{"user": {userID}}, &out)
 	return out.User, err
 }
 
 // conversation fetches one conversation
 // (https://docs.slack.dev/reference/methods/conversations.info/).
-func (a *api) conversation(ctx context.Context, token, channelID string) (conversation, error) {
+func (a *api) conversation(ctx context.Context, team, token, channelID string) (conversation, error) {
 	var out struct {
 		Channel conversation `json:"channel"`
 	}
-	err := a.call(ctx, token, "conversations.info", url.Values{"channel": {channelID}}, &out)
+	err := a.call(ctx, team, token, "conversations.info", url.Values{"channel": {channelID}}, &out)
 	return out.Channel, err
-}
-
-// limiter is a token bucket that REFUSES a request it cannot allow, rather than waiting for one.
-// It is the ClickUp provider's limiter, for the same reason: a hydration call runs inside a drain
-// goroutine that holds a claimed outbox row on a lease, so a limiter that slept would hold the row
-// for as long as it slept, while a refusal puts the delivery back on the retry ladder and gives the
-// worker its goroutine back at once.
-type limiter struct {
-	mu       sync.Mutex
-	tokens   float64
-	last     time.Time
-	burst    float64
-	perToken time.Duration
-	now      func() time.Time
-}
-
-func newLimiter(perMinute, burst int, now func() time.Time) (*limiter, error) {
-	if perMinute <= 0 || burst <= 0 {
-		return nil, errors.New("slack: PerMinute and Burst must be positive")
-	}
-	if now == nil {
-		now = time.Now
-	}
-	return &limiter{
-		tokens:   float64(burst),
-		last:     now(),
-		burst:    float64(burst),
-		perToken: time.Minute / time.Duration(perMinute),
-		now:      now,
-	}, nil
-}
-
-// allow takes one token and reports whether there was one.
-func (l *limiter) allow() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.now()
-	if elapsed := now.Sub(l.last); elapsed > 0 {
-		l.last = now
-		l.tokens = min(l.burst, l.tokens+float64(elapsed)/float64(l.perToken))
-	}
-	if l.tokens < 1 {
-		return false
-	}
-	l.tokens--
-	return true
 }

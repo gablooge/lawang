@@ -132,14 +132,14 @@ func (p *Provider) Hydrate(ctx context.Context, t tenancy.ID, c provider.Change)
 	}
 	obj := Object{d: d, channelType: d.channelType}
 	if d.subject.User != "" {
-		u, err := p.api.user(ctx, token, d.subject.User)
+		u, err := p.api.user(ctx, d.team, token, d.subject.User)
 		if err != nil {
 			return nil, err
 		}
 		obj.author = &u
 	}
 	if obj.channelType == "" {
-		conv, err := p.api.conversation(ctx, token, d.channel)
+		conv, err := p.api.conversation(ctx, d.team, token, d.channel)
 		if err != nil {
 			return nil, err
 		}

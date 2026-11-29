@@ -173,6 +173,19 @@ func (o VersionOrder) String() string {
 // it has more to say) instead of falling back to a scope it guessed.
 var ErrCannotDegrade = errors.New("provider: this change cannot be degraded")
 
+// ErrRateLimited reports a hydration that was not made, or not answered, because of a rate limit:
+// the provider's own limiter would not make the request, or the provider's API refused it as over
+// its limit. A provider wraps it into its own error (errors.Is finds it), and wraps nothing else
+// into it.
+//
+// It is the one hydration error that internal/pipeline treats differently from the rest, and the
+// difference is that it is never degraded: a rate limit is the API saying "later", not "never",
+// so the delivery walks the retry ladder and is hydrated when the limit allows. Degrading it
+// instead would deliver a record with the hydrated record's id and version but without what only
+// hydration adds (an author's name), and nothing would ever replace it, since the ledger skips an
+// id it already holds. Every other hydration error still degrades where the provider can.
+var ErrRateLimited = errors.New("provider: rate limited")
+
 // Degrader is the optional capability of a provider that can build a change's records from the
 // webhook body alone, when Hydrate could not reach its API. Without it a hydration failure simply
 // waits for the API to come back (architecture 3.2, step 4).
