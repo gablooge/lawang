@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -290,34 +291,44 @@ func TestAWaitEndsWithItsContext(t *testing.T) {
 }
 
 // TestTheCleanupHasOneBoundInTotal. The cleanup runs under the operator API's per-connection lock,
-// so a ClickUp that never answers a DELETE must not hold that lock for one client timeout (30
-// seconds) per webhook. The bound here is 200 ms for the whole cleanup, and the deletes hang until
-// the test ends: Register must come back about when the bound runs out, and say what it left.
+// so a ClickUp that never answers a DELETE must not hold that lock for one bound per webhook. Five
+// webhooks are created and the sixth create is refused, every delete hangs, and the bound is 500
+// ms. One bound in total returns after about 0.5 s; a bound per delete would take five times that,
+// 2.5 s. The ceiling of 1.5 s sits between the two, a full second clear of each, so it tells the
+// shapes apart and leaves room for a slow runner.
 func TestTheCleanupHasOneBoundInTotal(t *testing.T) {
 	t.Parallel()
-	fake := clickuptest.New(regToken, "9001", "9002", "9003")
+	const bound = 500 * time.Millisecond
+	fake := clickuptest.New(regToken, "9001", "9002", "9003", "9004", "9005", "9006")
 	srv := httptest.NewServer(fake)
 	stop := make(chan struct{})
 	t.Cleanup(func() { close(stop); srv.Close() })
 	p, err := clickup.New(clickup.Options{Tokens: fixedToken(regToken), BaseURL: srv.URL,
-		WebhookEndpoint: regEndpoint, CleanupTimeout: 200 * time.Millisecond})
+		WebhookEndpoint: regEndpoint, CleanupTimeout: bound})
 	if err != nil {
 		t.Fatal(err)
 	}
+	fake.Refuse(http.MethodPost, "/api/v2/team/9006/webhook", http.StatusInternalServerError)
+	// When the first delete arrived, in Unix nanoseconds. It is written on the fake's goroutine
+	// while the test reads it on its own, so it is an atomic.
+	var cleanupStarted atomic.Int64
 	fake.OnRequest(func(call string) {
 		if strings.HasPrefix(call, http.MethodDelete+" ") {
+			cleanupStarted.CompareAndSwap(0, time.Now().UnixNano())
 			<-stop // a ClickUp that never answers
 		}
 	})
-	fake.Refuse(http.MethodPost, "/api/v2/team/9003/webhook", http.StatusInternalServerError)
 
-	start := time.Now()
 	_, err = p.Register(context.Background(), testTenant, credential(t, map[string]string{"token": regToken}), nil)
-	if took := time.Since(start); took > 10*time.Second {
-		t.Errorf("Register took %v with every delete hanging, want about the 200 ms bound", took)
+	started := cleanupStarted.Load()
+	if started == 0 {
+		t.Fatal("no delete was attempted, so this proves nothing")
 	}
-	if err == nil || !strings.Contains(err.Error(), "2 webhooks this call created could not be removed again") {
-		t.Errorf("err = %v, want it to say both created webhooks were left", err)
+	if took := time.Since(time.Unix(0, started)); took > 3*bound {
+		t.Errorf("the cleanup took %v with every delete hanging, want about one bound of %v in total", took, bound)
+	}
+	if err == nil || !strings.Contains(err.Error(), "5 webhooks this call created could not be removed again") {
+		t.Errorf("err = %v, want it to say all five created webhooks were left", err)
 	}
 }
 

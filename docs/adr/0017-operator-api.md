@@ -210,8 +210,9 @@ production already refuses to start without. `nango` and `azureapp` are built an
 needs the answer to the cut-list question, and ADR 16 decision 2 says what a selector must not do
 to the key rule when it comes.
 
-**`lawang worker` is still not wired.** Issue #14 records the proposal that this item own it, for
-the maintainer to decide. `serve` now registers ClickUp, so a signed delivery for a connected
+**`lawang worker` is still not wired.** Issue #14 records the proposal that this item own it. It
+and the per-tenant sink configuration it needs are B27's second half (#27), because B27's "Done
+when" cannot be met without them. `serve` now registers ClickUp, so a signed delivery for a connected
 workspace is stored in the outbox, and it waits there until the drain is wired, which is what the
 outbox is for.
 
