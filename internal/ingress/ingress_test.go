@@ -118,7 +118,7 @@ type scripted struct {
 
 func (scripted) Key() string { return "scripted" }
 
-func (s scripted) Handshake(r *http.Request, body []byte) (provider.Reply, bool) {
+func (s scripted) Handshake(r *http.Request, body []byte, _ time.Time) (provider.Reply, bool) {
 	return s.handshake(r, body)
 }
 
@@ -797,6 +797,7 @@ func TestTheVerdictDecidesTheStatus(t *testing.T) {
 		{ingress.Duplicate, http.StatusOK},
 		{ingress.Parked, http.StatusOK},
 		{ingress.Unverified, http.StatusUnauthorized},
+		{ingress.Ignored, http.StatusOK},
 	}
 	for _, c := range cases {
 		t.Run(c.verdict.String(), func(t *testing.T) {
@@ -1693,6 +1694,7 @@ func TestVerdictStringNamesEveryVerdict(t *testing.T) {
 		ingress.Duplicate:  "duplicate",
 		ingress.Parked:     "parked",
 		ingress.Unverified: "unverified",
+		ingress.Ignored:    "ignored",
 		ingress.Verdict(0): "invalid",
 		ingress.Verdict(9): "invalid",
 	}

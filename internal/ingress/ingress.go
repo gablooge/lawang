@@ -172,6 +172,10 @@ const (
 	Parked
 	// Unverified is the one thing that answers 401: no candidate's secret verified the bytes.
 	Unverified
+	// Ignored is a delivery of an event its provider never stores (provider.Ignorer), so nothing
+	// was written anywhere: 200. A provider must not retry it, and it is not a signature failure
+	// unless its signature failed, which is Unverified.
+	Ignored
 )
 
 // String names the verdict for a log line.
@@ -185,6 +189,8 @@ func (v Verdict) String() string {
 		return "parked"
 	case Unverified:
 		return "unverified"
+	case Ignored:
+		return "ignored"
 	default:
 		return "invalid"
 	}
@@ -195,7 +201,7 @@ func (v Verdict) status() int {
 	switch v {
 	case Stored:
 		return http.StatusAccepted
-	case Duplicate, Parked:
+	case Duplicate, Parked, Ignored:
 		return http.StatusOK
 	case Unverified:
 		return http.StatusUnauthorized
@@ -304,6 +310,10 @@ type Options struct {
 	// Routes are the other routes the server answers. They are served behind the same path
 	// guard as the webhook endpoint, which is the reason they are given here: see New.
 	Routes []Route
+	// Now is the edge's clock, which stamps provider.Request.ReceivedAt once the body has been
+	// read. Nil means time.Now. A test sets it to put a delivery at the edge of a provider's
+	// replay window.
+	Now func() time.Time
 }
 
 // edge serves the webhook route. It is unexported, and so is its ServeHTTP, so that nothing
@@ -315,6 +325,7 @@ type edge struct {
 	acceptTimeout time.Duration
 	log           *slog.Logger
 	publicBaseURL string
+	now           func() time.Time
 }
 
 // New returns the handler the server serves, or says what is missing. A nil registry or a nil hub
@@ -383,6 +394,10 @@ func New(reg *provider.Registry, hub Hub, opts Options) (http.Handler, error) {
 		acceptTimeout: opts.AcceptTimeout,
 		log:           opts.Logger,
 		publicBaseURL: base,
+		now:           opts.Now,
+	}
+	if h.now == nil {
+		h.now = time.Now
 	}
 	if h.maxBody == 0 {
 		h.maxBody = DefaultMaxBody
@@ -683,13 +698,19 @@ func (h *edge) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The moment the delivery is whole, by this deployment's clock and never by anything the
+	// sender wrote. It is taken after the body and not when the handler starts, so that a sender
+	// who trickles a captured body in slowly is judged by when it finished: the stricter of the
+	// two readings of a replay window.
+	receivedAt := h.now()
 
 	// The handshake runs before anything is resolved or verified, because a challenge arrives
 	// when no subscription exists yet. The provider is handed the request with its body already
-	// consumed, so it cannot read a second, different copy of it.
+	// consumed, so it cannot read a second, different copy of it, and the receive time, so that a
+	// signed challenge is judged by the edge's clock like every delivery.
 	handshakeReq := *r
 	handshakeReq.Body = http.NoBody
-	if reply, handled := source.Handshake(&handshakeReq, body); handled {
+	if reply, handled := source.Handshake(&handshakeReq, body, receivedAt); handled {
 		h.writeReply(w, entry.Key(), reply)
 		return
 	}
@@ -697,10 +718,11 @@ func (h *edge) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), h.acceptTimeout)
 	defer cancel()
 	verdict, err := h.hub.Accept(ctx, entry, provider.Request{
-		Method: r.Method,
-		URL:    h.publicURL(r),
-		Header: provider.NewHeader(r.Header),
-		Body:   body,
+		Method:     r.Method,
+		URL:        h.publicURL(r),
+		Header:     provider.NewHeader(r.Header),
+		Body:       body,
+		ReceivedAt: receivedAt,
 	})
 	switch {
 	case err != nil && r.Context().Err() != nil:

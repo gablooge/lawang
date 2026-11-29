@@ -1,0 +1,33 @@
+{
+    "token": "PLACEHOLDERVERIFICATIONTOKEN",
+    "team_id": "T0PLACEHOLD",
+    "api_app_id": "A0PLACEHOLD",
+    "event": {
+        "type": "message",
+        "subtype": "message_changed",
+        "hidden": true,
+        "channel": "C0GENERAL",
+        "ts": "1752064400.000300",
+        "message": {
+            "type": "message",
+            "user": "U0PLACEBEN",
+            "text": "Placeholder text, as edited.",
+            "ts": "1752064245.000200",
+            "edited": {
+                "user": "U0PLACEBEN",
+                "ts": "1752064400.000300"
+            }
+        }
+    },
+    "type": "event_callback",
+    "authorizations": [
+        {
+            "team_id": "T0PLACEHOLD",
+            "user_id": "U0PLACEBOT",
+            "is_bot": true,
+            "is_enterprise_install": false
+        }
+    ],
+    "event_id": "Ev0PLACEHOLD3",
+    "event_time": 1752064400
+}

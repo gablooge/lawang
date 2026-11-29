@@ -313,18 +313,21 @@ func TestHydrateRefusesAPayloadThatIsNotTheChangesOwn(t *testing.T) {
 	}
 }
 
-// What the API answers with, other than the answer.
+// What the API answers with, other than the answer. A 429 is ClickUp's own rate limit, and it
+// alone carries provider.ErrRateLimited, the sentinel the pipeline reads (ADR 19 decision 9).
 func TestHydrateOnAnAPIThatRefuses(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		status int
-		want   error
+		name        string
+		status      int
+		want        error
+		rateLimited bool
 	}{
-		{"unauthorized", http.StatusUnauthorized, clickup.ErrAPI},
-		{"forbidden", http.StatusForbidden, clickup.ErrAPI},
-		{"not found", http.StatusNotFound, clickup.ErrNotFound},
-		{"rate limited by clickup", http.StatusTooManyRequests, clickup.ErrAPI},
-		{"server error", http.StatusInternalServerError, clickup.ErrAPI},
+		{"unauthorized", http.StatusUnauthorized, clickup.ErrAPI, false},
+		{"forbidden", http.StatusForbidden, clickup.ErrAPI, false},
+		{"not found", http.StatusNotFound, clickup.ErrNotFound, false},
+		{"rate limited by clickup", http.StatusTooManyRequests, clickup.ErrAPI, true},
+		{"server error", http.StatusInternalServerError, clickup.ErrAPI, false},
+		{"unavailable", http.StatusServiceUnavailable, clickup.ErrAPI, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, api := newHydrating(t)
@@ -336,6 +339,9 @@ func TestHydrateOnAnAPIThatRefuses(t *testing.T) {
 			_, err = p.Hydrate(context.Background(), testTenant, changes[0])
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("Hydrate: %v, want %v", err, tc.want)
+			}
+			if got := errors.Is(err, provider.ErrRateLimited); got != tc.rateLimited {
+				t.Fatalf("Hydrate: %v, carries provider.ErrRateLimited = %t, want %t", err, got, tc.rateLimited)
 			}
 			// The fake answers a body with an error code in it, the way ClickUp does. None of
 			// it may reach the error, which ends up in last_error.
@@ -565,8 +571,14 @@ func TestTheRateLimiterRefusesAboveItsCapacity(t *testing.T) {
 			t.Fatalf("hydration %d of the burst: %v", i, err)
 		}
 	}
-	if _, err := p.Hydrate(context.Background(), testTenant, changes[0]); !errors.Is(err, clickup.ErrRateLimited) {
+	_, err = p.Hydrate(context.Background(), testTenant, changes[0])
+	if !errors.Is(err, clickup.ErrRateLimited) {
 		t.Fatalf("the third hydration: %v, want ErrRateLimited", err)
+	}
+	// The pipeline tells a rate limit from every other hydration failure by the provider's
+	// sentinel, and retries it rather than degrading it (ClickUp cannot degrade anyway).
+	if !errors.Is(err, provider.ErrRateLimited) {
+		t.Fatalf("the refusal %v does not wrap provider.ErrRateLimited", err)
 	}
 	if n := len(api.seen()); n != 2 {
 		t.Errorf("the API saw %d requests, want 2: a refused request must not be made", n)

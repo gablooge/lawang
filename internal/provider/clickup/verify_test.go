@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gablooge/lawang/internal/provider"
 	"github.com/gablooge/lawang/internal/provider/clickup"
@@ -176,7 +177,7 @@ func TestHandshakeAnswersNothing(t *testing.T) {
 		[]byte(`{"type":"url_verification","challenge":"abc"}`),
 		[]byte("<script>alert(1)</script>"),
 	} {
-		reply, ok := p.Handshake(r, body)
+		reply, ok := p.Handshake(r, body, time.Now())
 		if ok {
 			t.Errorf("answered a handshake for %q", body)
 		}

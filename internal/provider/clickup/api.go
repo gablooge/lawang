@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/gablooge/lawang/internal/provider"
+	"github.com/gablooge/lawang/internal/provider/ratelimit"
 )
 
 // DefaultBaseURL is where ClickUp's API is. B12 points a Provider at a fake server instead.
@@ -52,9 +54,9 @@ const (
 )
 
 // ErrRateLimited reports a request the rate limiter would not make. It is not a failure of
-// ClickUp's and not a dead letter: the delivery goes back on the retry ladder, which is what
-// paces the drain. See limiter.
-var ErrRateLimited = errors.New("clickup: the rate limiter is at capacity")
+// ClickUp's and not a dead letter: it wraps provider.ErrRateLimited, so internal/pipeline puts the
+// delivery back on the retry ladder, which is what paces the drain (internal/provider/ratelimit).
+var ErrRateLimited = fmt.Errorf("clickup: the rate limiter is at capacity: %w", provider.ErrRateLimited)
 
 // ErrAPI reports a call to ClickUp that did not come back with what was asked for. Its message
 // carries the status and this package's own words, never the response body and never the request
@@ -72,7 +74,7 @@ type api struct {
 	base    string
 	client  *http.Client
 	tokens  Tokens
-	limiter *limiter
+	limiter *ratelimit.Bucket
 }
 
 func newAPI(opts Options) (*api, error) {
@@ -111,9 +113,9 @@ func newAPI(opts Options) (*api, error) {
 	if burst == 0 {
 		burst = DefaultBurst
 	}
-	lim, err := newLimiter(perMinute, burst, opts.Now)
+	lim, err := ratelimit.New(perMinute, burst, opts.Now)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("clickup: PerMinute and Burst: %w", err)
 	}
 	return &api{base: base, client: client, tokens: opts.Tokens, limiter: lim}, nil
 }
@@ -145,7 +147,7 @@ type pacing int
 
 const (
 	// refuse answers ErrRateLimited at once. It is hydration's, which runs on a drain goroutine
-	// holding a claimed row on a lease and has the retry ladder to pace it (see limiter).
+	// holding a claimed row on a lease and has the retry ladder to pace it (internal/provider/ratelimit).
 	refuse pacing = iota + 1
 	// wait blocks until a token is free or the context is done. It is the registrar's: a
 	// registration is one request per workspace, made while an operator waits for the answer, and
@@ -160,11 +162,11 @@ const (
 func (a *api) do(ctx context.Context, p pacing, token, method, path string, query url.Values, body []byte, out any) error {
 	switch p {
 	case wait:
-		if err := a.limiter.wait(ctx); err != nil {
+		if err := a.limiter.Wait(ctx); err != nil {
 			return fmt.Errorf("%w: waiting for the rate limiter: %w", ErrAPI, err)
 		}
 	default:
-		if !a.limiter.allow() {
+		if !a.limiter.Allow() {
 			return ErrRateLimited
 		}
 	}
@@ -216,6 +218,12 @@ func (a *api) do(ctx context.Context, p pacing, token, method, path string, quer
 		return ErrNotFound
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("%w: %w (status %d)", ErrAPI, errUnauthorized, resp.StatusCode)
+	case http.StatusTooManyRequests:
+		// ClickUp's own limit, per token. It is still ErrAPI, so the registrar reads it as the
+		// failed call it is, and it also carries provider.ErrRateLimited, the one way the
+		// pipeline tells a rate limit apart (ADR 19 decision 9). ClickUp is not a Degrader, so
+		// the delivery walks the retry ladder either way; what changes is that it says why.
+		return fmt.Errorf("%w: status %d: %w", ErrAPI, resp.StatusCode, provider.ErrRateLimited)
 	default:
 		// The status and nothing else. A ClickUp error body echoes the request, and a 401 body
 		// is the least useful place to go looking for a secret that might be in it.
@@ -278,83 +286,4 @@ func (a *api) comment(ctx context.Context, token, taskID, commentID string) (com
 	}
 	return comment{}, fmt.Errorf("%w: the comment is not in the %d newest of its task",
 		ErrNotFound, commentPage*maxCommentPages)
-}
-
-// limiter is a token bucket that REFUSES a request it cannot allow, rather than waiting for one.
-//
-// Waiting is the usual shape and it is the wrong one here. A hydration call runs inside a drain
-// goroutine that holds a claimed outbox row on a lease, so a limiter that slept would hold the
-// row (and its entity's whole queue) for as long as it slept, and a backlog of deliveries would
-// turn into a pile of sleeping goroutines each sitting on a lease that may expire under it. The
-// retry ladder is already the thing that paces a provider that cannot keep up: a refusal puts the
-// delivery back with a backoff, the worker gets its goroutine back at once, and nothing is lost.
-//
-// It is a bucket rather than a counter per minute so that a burst after a quiet period is allowed
-// (which is what a drain catching up looks like) without ever exceeding the rate over any window
-// longer than the burst.
-type limiter struct {
-	mu       sync.Mutex
-	tokens   float64
-	last     time.Time
-	burst    float64
-	perToken time.Duration
-	now      func() time.Time
-}
-
-func newLimiter(perMinute, burst int, now func() time.Time) (*limiter, error) {
-	if perMinute <= 0 || burst <= 0 {
-		return nil, errors.New("clickup: PerMinute and Burst must be positive")
-	}
-	if now == nil {
-		now = time.Now
-	}
-	return &limiter{
-		tokens:   float64(burst),
-		last:     now(),
-		burst:    float64(burst),
-		perToken: time.Minute / time.Duration(perMinute),
-		now:      now,
-	}, nil
-}
-
-// allow takes one token and reports whether there was one.
-func (l *limiter) allow() bool {
-	_, ok := l.take()
-	return ok
-}
-
-// take takes one token if there is one. When there is not, it says how long until there will be.
-func (l *limiter) take() (time.Duration, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.now()
-	if elapsed := now.Sub(l.last); elapsed > 0 {
-		l.last = now
-		l.tokens = min(l.burst, l.tokens+float64(elapsed)/float64(l.perToken))
-	}
-	if l.tokens < 1 {
-		return time.Duration((1 - l.tokens) * float64(l.perToken)), false
-	}
-	l.tokens--
-	return 0, true
-}
-
-// wait takes one token, sleeping until one is free, or returns the context's error. It never
-// waits past what one token takes to refill, then asks again, because another caller may have
-// taken the token it was waiting for. It sleeps on the real clock: Options.Now moves the bucket,
-// not the sleep, so a test that freezes the clock must not use a waiting call.
-func (l *limiter) wait(ctx context.Context) error {
-	for {
-		d, ok := l.take()
-		if ok {
-			return nil
-		}
-		t := time.NewTimer(max(d, time.Millisecond))
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return ctx.Err()
-		case <-t.C:
-		}
-	}
 }

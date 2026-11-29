@@ -3,6 +3,7 @@ package pipeline_test
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/gablooge/lawang/internal/pipeline"
 	"github.com/gablooge/lawang/internal/provider"
@@ -37,8 +38,8 @@ func (n neverDegrades) Hydrate(ctx context.Context, t tenancy.ID, c provider.Cha
 func (n neverDegrades) Normalize(h provider.Hydrated, c provider.Change) ([]record.Record, error) {
 	return n.p.Normalize(h, c)
 }
-func (n neverDegrades) Handshake(r *http.Request, body []byte) (provider.Reply, bool) {
-	return n.p.Handshake(r, body)
+func (n neverDegrades) Handshake(r *http.Request, body []byte, at time.Time) (provider.Reply, bool) {
+	return n.p.Handshake(r, body, at)
 }
 
 func (n neverDegrades) DeliveryKeys(body []byte, h provider.Header) (provider.DeliveryKeys, error) {

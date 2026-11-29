@@ -239,6 +239,11 @@ type Prepared struct {
 // like a move. A provider that cannot degrade, or that says this particular body does not carry
 // what the scope is made of (provider.ErrCannotDegrade), gets the hydration error back as a
 // retryable failure. A guessed scope is never an option.
+//
+// A hydration refused by a rate limit (provider.ErrRateLimited) is never degraded, whatever the
+// provider can do: it comes back as a retryable failure, and the delivery is hydrated once the
+// limit allows. A degraded record is the answer to an API that cannot be reached, and one that is
+// merely busy will answer on a later attempt.
 func (p *Pipeline) Normalize(ctx context.Context, d Delivery) (Normalized, error) {
 	if _, err := tenancy.Parse(d.Tenant.String()); err != nil {
 		// Fail closed. A record sealed for no tenant is a record no sink can be given safely.
@@ -296,6 +301,14 @@ func hydrateAndNormalize(ctx context.Context, prov provider.Provider, t tenancy.
 			return nil, false, fmt.Errorf("%w: normalize: %w", ErrDeadLetter, err)
 		}
 		return recs, false, nil
+	}
+	if errors.Is(hydrateErr, provider.ErrRateLimited) {
+		// The API said "later", not "never". A degraded record would carry the hydrated id and
+		// version without what only hydration adds (an author's name), and the ledger skips an
+		// id it already holds, so nothing would ever replace it. So a rate limit walks the retry
+		// ladder, which is what paces a provider that cannot keep up, and is never degraded.
+		// Every other hydration error degrades where the provider can.
+		return nil, false, fmt.Errorf("hydrate: %w", hydrateErr)
 	}
 	deg, ok := prov.(provider.Degrader)
 	if !ok {
