@@ -53,11 +53,13 @@ clean, permission-stamped record delivered exactly once to your memory, search, 
 > ClickUp's webhooks registered, updated in place on a second completion) and deleted (every
 > webhook deregistered at the provider first). `lawang connect clickup` does the first two from
 > the environment, never from an argument, and `lawang sink` sets the tenant's sink (an endpoint
-> and a bearer token, sealed into the vault like a provider credential). **A compose stack runs it
-> locally with nothing but Docker**: `make compose-up` generates the passwords and the vault key,
-> builds the static image, and starts Postgres (bootstrapped as the non-superuser role), the
-> migrations, `serve`, the worker, a fake ClickUp and the strict stub sink, and
-> `make compose-acceptance` runs the M1 acceptance suite against a throwaway copy of it. The design
+> and a bearer token, sealed into the vault like a provider credential). The API is specified in
+> [docs/api/openapi.yaml](docs/api/openapi.yaml), with a `curl` walkthrough in
+> [docs/api/README.md](docs/api/README.md). **A compose stack runs it locally with nothing but
+> Docker**: `make compose-up` generates the passwords and the vault key, builds the static image,
+> and starts Postgres (bootstrapped as the non-superuser role), the migrations, `serve`, the
+> worker, a fake ClickUp and the strict stub sink, and `make compose-acceptance` runs the M1
+> acceptance suite against a throwaway copy of it. The design
 > is written down in [docs/architecture.md](docs/architecture.md), the build order in
 > [docs/roadmap.md](docs/roadmap.md),
 > and day-to-day progress in [docs/backlog.md](docs/backlog.md). The first release, v0.1.0, is the

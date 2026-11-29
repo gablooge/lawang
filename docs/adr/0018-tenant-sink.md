@@ -42,7 +42,9 @@ its credential, and deleting its connection would revoke the sink.
 | `GET /v1/sink` | 200 with the kind and the endpoint's origin (scheme and host), or 404 |
 | `DELETE /v1/sink` | revokes the entry, 200, or 404 |
 
-The tenant is the operator credential's, as everywhere in `/v1`; a body that names one is refused
+The three operations are in the API's spec, `docs/api/openapi.yaml`, with walkthrough steps in
+`docs/api/README.md` that `internal/operator` runs against the API (added when #82 merged into this
+branch). The tenant is the operator credential's, as everywhere in `/v1`; a body that names one is refused
 as an unknown field. **No answer carries the path, the query or the token.** A refusal names the
 field or the variable and never the value.
 
