@@ -56,6 +56,14 @@ type registrar struct {
 	generation    int
 	existingSeen  [][]provider.Subscription
 	deregistered  []provider.Subscription
+	// v is the vault Deregister reads the tenant's token from, the way ClickUp's does, so that a
+	// deregistration with a refused credential in the vault fails here too.
+	v vault.Vault
+	// entered and release, when set, hold Register open until the test lets it go: entered is
+	// closed once Register has started, and Register then waits for release to be closed.
+	entered, release chan struct{}
+	events           []string // "registered" and "deregistered", in the order they happened
+	onRegister       func()   // called at the start of Register, outside the mutex
 }
 
 func newRegistrar(resources ...string) *registrar {
@@ -64,7 +72,20 @@ func newRegistrar(resources ...string) *registrar {
 
 func (r *registrar) Register(_ context.Context, t tenancy.ID, cred provider.Credential, existing []provider.Subscription) ([]provider.Subscription, error) {
 	r.mu.Lock()
+	entered, release, onRegister := r.entered, r.release, r.onRegister
+	r.mu.Unlock()
+	if onRegister != nil {
+		onRegister()
+	}
+	if release != nil {
+		// Waited for outside the mutex, so that nothing about this double serializes what the
+		// code under test does not.
+		close(entered)
+		<-release
+	}
+	r.mu.Lock()
 	defer r.mu.Unlock()
+	defer func() { r.events = append(r.events, "registered") }()
 	r.existingSeen = append(r.existingSeen, slices.Clone(existing))
 	if r.registerErr != nil {
 		return nil, r.registerErr
@@ -106,13 +127,21 @@ func (r *registrar) Renew(_ context.Context, s provider.Subscription) (provider.
 	return s, nil
 }
 
-func (r *registrar) Deregister(_ context.Context, s provider.Subscription) error {
+func (r *registrar) Deregister(ctx context.Context, s provider.Subscription) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.deregisterErr != nil {
 		return r.deregisterErr
 	}
+	c, err := r.v.Fetch(ctx, s.Tenant, regKey)
+	if err != nil {
+		return err
+	}
+	if tok, err := c.Field("token"); err != nil || tok != goodToken {
+		return fmt.Errorf("%w: the vault holds a token the provider refuses", provider.ErrBadCredential)
+	}
 	r.deregistered = append(r.deregistered, s)
+	r.events = append(r.events, "deregistered")
 	return nil
 }
 
@@ -171,6 +200,7 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	r := newRegistrar("ws1", "ws2")
+	r.v = v
 	pr, err := provider.NewRegistry(r, fake.New(plainKey))
 	if err != nil {
 		t.Fatal(err)

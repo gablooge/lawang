@@ -999,8 +999,12 @@ does not carry the list a task is in and a degraded record would need a guessed 
 ([ADR 15](adr/0015-clickup-provider.md)). It is also a `Registrar` since B14 (ADR 17): it creates
 one workspace-level webhook per workspace the token can see, updates an existing one in place
 (`PUT /webhook/{id}`) rather than creating a second, and deletes what a failed registration
-created. `lawang serve` registers it, hydrating with each tenant's token from the vault and
-registering its webhooks at `LAWANG_PUBLIC_BASE_URL` followed by `/ingress/clickup`.
+created, waiting for the rate limiter where hydration is refused by it. The operator API undoes a
+completion whose rows could not all be written, webhooks, rows and credential together, so neither
+a refused row nor a refused token leaves anything behind. `lawang serve` registers it, hydrating
+with each tenant's token from the vault, calling the API at `LAWANG_CLICKUP_API_URL` (https only,
+unless `LAWANG_INSECURE_PROVIDER_APIS` is true) and registering its webhooks at
+`LAWANG_PUBLIC_BASE_URL` followed by `/ingress/clickup`.
 
 `Credential` is the one exception at the provider interface, and it stays opaque there. `Registrar`
 cannot be written without naming it, and no two providers' credentials have a field in common, so

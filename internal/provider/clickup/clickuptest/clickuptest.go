@@ -39,6 +39,7 @@ type Server struct {
 	webhooks map[string]Webhook
 	calls    []string // "METHOD path", in order
 	refuse   map[string]int
+	hook     func(call string)
 }
 
 // New returns a fake that accepts token and nothing else, and on which that token can see teams.
@@ -64,7 +65,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.calls = append(s.calls, key)
 	status, refused := s.refuse[key]
+	hook := s.hook
 	s.mu.Unlock()
+	if hook != nil {
+		hook(key)
+	}
 	if r.Header.Get("Authorization") != s.token || len(r.Header.Values("Authorization")) != 1 {
 		http.Error(w, `{"err":"Token invalid","ECODE":"OAUTH_025"}`, http.StatusUnauthorized)
 		return
@@ -81,6 +86,14 @@ func (s *Server) Refuse(method, path string, status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refuse[method+" "+path] = status
+}
+
+// OnRequest calls f with "METHOD path" at the start of every later request, before anything is
+// answered: a test uses it to act at a chosen moment, such as cancelling the caller's context.
+func (s *Server) OnRequest(f func(call string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hook = f
 }
 
 // Allow undoes Refuse.

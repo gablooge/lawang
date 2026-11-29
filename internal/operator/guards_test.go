@@ -1,16 +1,21 @@
 package operator_test
 
 import (
+	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gablooge/lawang/internal/ingress"
 	"github.com/gablooge/lawang/internal/operator"
 	"github.com/gablooge/lawang/internal/provider"
+	"github.com/gablooge/lawang/internal/vault"
 )
 
 // TestARegistrarsSubscriptionForAnotherTenantOrProviderIsNotStored. Row-level security would
@@ -53,6 +58,154 @@ func TestARegistrationTheTableRefusesIsAConflictAndNotAnOutage(t *testing.T) {
 	}
 	if c := e.connection(tok); c.State != operator.StatePending {
 		t.Errorf("the connection became %s after a refused registration", c.State)
+	}
+	// And it is undone: both webhooks the registrar created are deregistered, the row that was
+	// written before the refusal is gone, and so is the credential nothing was registered with.
+	// A webhook left behind would post deliveries no row records, and the retry would meet it.
+	if got := e.reg.deregisteredResources(); !slices.Equal(got, []string{"ws1", "ws2"}) {
+		t.Errorf("deregistered %v, want both webhooks this completion created", got)
+	}
+	if n := e.subscriptionCount(tenantA); n != 0 {
+		t.Errorf("%d rows are left from the refused registration", n)
+	}
+	if _, err := e.v.Fetch(e.ctx, tenantA, regKey); !errors.Is(err, vault.ErrNotFound) {
+		t.Errorf("the credential of a refused completion is still stored: %v", err)
+	}
+	// The retry works once the registrar behaves.
+	e.reg.set(func(r *registrar) { r.tamper = nil })
+	e.want(e.complete(tok, regKey, map[string]string{"token": goodToken}), http.StatusOK, "the retry")
+}
+
+// TestAnUpdatedRowIsNotUndone. On a re-registration the rows that already existed and come back
+// unchanged are not this call's to undo: deregistering them would disconnect a working workspace.
+func TestAnUpdatedRowIsNotUndone(t *testing.T) {
+	t.Parallel()
+	e := setup(t)
+	tok := e.issue(tenantA)
+	e.want(e.create(tok, regKey), http.StatusCreated, "create")
+	e.want(e.complete(tok, regKey, map[string]string{"token": goodToken}), http.StatusOK, "complete")
+	// ws3 is new and collides with ws1's webhook id, so the second completion is refused after ws1
+	// and ws2 were updated in place.
+	e.reg.set(func(r *registrar) {
+		r.resources = []string{"ws1", "ws2", "ws3"}
+		r.tamper = func(s *provider.Subscription) {
+			if s.Resource == "ws3" {
+				s.External = "ext-ws1-1"
+			}
+		}
+	})
+	e.want(e.complete(tok, regKey, map[string]string{"token": goodToken}), http.StatusConflict, "complete again")
+	if got := e.reg.deregisteredResources(); !slices.Equal(got, []string{"ws3"}) {
+		t.Errorf("deregistered %v, want only ws3, which this call created", got)
+	}
+	if n := e.subscriptionCount(tenantA); n != 2 {
+		t.Errorf("%d rows, want ws1 and ws2 kept", n)
+	}
+	if c := e.connection(tok); c.State != operator.StateActive {
+		t.Errorf("the connection is %s, want it still active", c.State)
+	}
+}
+
+// TestARefusedTokenDoesNotReplaceAWorkingOne. Re-running "lawang connect" is documented as safe.
+// With a mistyped token it must leave the connection as it was: the vault keeps the token that
+// works, and the connection can still be deleted, which needs that token to deregister.
+func TestARefusedTokenDoesNotReplaceAWorkingOne(t *testing.T) {
+	t.Parallel()
+	e := setup(t)
+	tok := e.issue(tenantA)
+	e.want(e.create(tok, regKey), http.StatusCreated, "create")
+	e.want(e.complete(tok, regKey, map[string]string{"token": goodToken}), http.StatusOK, "complete")
+
+	e.want(e.complete(tok, regKey, map[string]string{"token": "a-mistyped-token"}), http.StatusBadRequest, "complete with a refused token")
+	c, err := e.v.Fetch(e.ctx, tenantA, regKey)
+	if err != nil {
+		t.Fatalf("the credential is gone: %v", err)
+	}
+	if got, _ := c.Field("token"); got != goodToken {
+		t.Error("the vault holds the refused token in place of the one that works")
+	}
+	if c := e.connection(tok); c.State != operator.StateActive || len(c.Subscriptions) != 2 {
+		t.Errorf("connection %+v, want it as it was", c)
+	}
+	e.want(e.do(tok, http.MethodDelete, "/v1/connections/"+regKey, nil), http.StatusOK, "delete afterwards")
+}
+
+// TestTheUndoOutlivesTheRequest. The commonest reason a completion fails is that its request ran
+// out of time, so the undo runs on a context of its own: the credential that worked is put back
+// even when the request's context is already gone.
+func TestTheUndoOutlivesTheRequest(t *testing.T) {
+	t.Parallel()
+	e := setup(t)
+	tok := e.issue(tenantA)
+	e.want(e.create(tok, regKey), http.StatusCreated, "create")
+	e.want(e.complete(tok, regKey, map[string]string{"token": goodToken}), http.StatusOK, "complete")
+
+	ctx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+	e.reg.set(func(r *registrar) {
+		r.onRegister = cancel
+		r.registerErr = context.Canceled
+	})
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://lawang.test/v1/connections/"+regKey+"/complete",
+		strings.NewReader(`{"credential":{"token":"a-token-that-never-registered"}}`))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	e.handler.ServeHTTP(httptest.NewRecorder(), req)
+	if ctx.Err() == nil {
+		t.Fatal("the request's context was never cancelled, so this proves nothing")
+	}
+	c, err := e.v.Fetch(e.ctx, tenantA, regKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := c.Field("token"); got != goodToken {
+		t.Error("the credential was not put back: the undo ran on the request's dead context")
+	}
+}
+
+// TestACompletionAndADeletionOfOneConnectionDoNotInterleave. A deletion that ran while a
+// completion was between its registration and its rows would list no subscription, revoke the
+// credential, delete the connection, and leave the completion to write rows for webhooks nobody
+// will ever deregister. The per-connection lock makes the deletion wait.
+func TestACompletionAndADeletionOfOneConnectionDoNotInterleave(t *testing.T) {
+	t.Parallel()
+	e := setup(t)
+	tok := e.issue(tenantA)
+	e.want(e.create(tok, regKey), http.StatusCreated, "create")
+	entered, release := make(chan struct{}), make(chan struct{})
+	e.reg.set(func(r *registrar) { r.entered, r.release = entered, release })
+
+	completed := make(chan response, 1)
+	go func() { completed <- e.complete(tok, regKey, map[string]string{"token": goodToken}) }()
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the completion never reached the registrar")
+	}
+	e.reg.set(func(r *registrar) { r.entered, r.release = nil, nil })
+	deleted := make(chan response, 1)
+	go func() { deleted <- e.do(tok, http.MethodDelete, "/v1/connections/"+regKey, nil) }()
+	select {
+	case r := <-deleted:
+		close(release)
+		<-completed
+		t.Fatalf("the deletion finished (%d) while the completion was still registering", r.status)
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(release)
+	if r := <-completed; r.status != http.StatusOK {
+		t.Fatalf("complete: %d %s", r.status, r.body)
+	}
+	if r := <-deleted; r.status != http.StatusOK {
+		t.Fatalf("delete: %d %s", r.status, r.body)
+	}
+	e.reg.mu.Lock()
+	events := slices.Clone(e.reg.events)
+	e.reg.mu.Unlock()
+	if !slices.Equal(events, []string{"registered", "deregistered", "deregistered"}) {
+		t.Errorf("events %v, want the registration and then both deregistrations", events)
+	}
+	if n := e.subscriptionCount(tenantA); n != 0 {
+		t.Errorf("%d rows are left after the deletion", n)
 	}
 }
 

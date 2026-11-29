@@ -48,17 +48,15 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	}
 
 	// Every provider this binary serves, known at compile time and never changed afterwards.
-	// ClickUp hydrates with each tenant's token from the vault, and registers its webhooks at
-	// LAWANG_PUBLIC_BASE_URL; with none configured it still accepts deliveries for the
-	// subscriptions that exist, and refuses to register new ones rather than guess the URL.
 	//
 	// The drain is not wired yet ("lawang worker" is not built), so a delivery accepted here waits
 	// in the outbox until it is: that is what the outbox is for.
-	endpoint := ""
-	if cfg.PublicBaseURL != "" {
-		endpoint = cfg.PublicBaseURL + "/ingress/" + clickup.Key
+	if cfg.InsecureProviderAPIs {
+		// Loud on purpose: every tenant's ClickUp token now travels in the clear if the URL is http.
+		logger.Warn("LAWANG_INSECURE_PROVIDER_APIS is true: a provider API URL may be plain http, and tenants' tokens are sent over it unencrypted",
+			"clickup_api_url", cfg.ClickUpAPIURL)
 	}
-	cu, err := clickup.New(clickup.Options{Tokens: clickup.VaultTokens(v), WebhookEndpoint: endpoint})
+	cu, err := newClickUp(cfg, v)
 	if err != nil {
 		return err
 	}
@@ -85,6 +83,23 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		return listenError(ctx, err)
 	}
 	return serveOn(ctx, ln, handler, logger)
+}
+
+// newClickUp is the ClickUp provider serve registers. It hydrates with each tenant's token from
+// the vault, calls the API at LAWANG_CLICKUP_API_URL, and registers its webhooks at
+// LAWANG_PUBLIC_BASE_URL followed by /ingress/clickup; with no public URL configured it still
+// accepts deliveries for the subscriptions that exist, and refuses to register new ones rather
+// than guess the URL.
+func newClickUp(cfg config.Config, v vault.Vault) (*clickup.Provider, error) {
+	endpoint := ""
+	if cfg.PublicBaseURL != "" {
+		endpoint = cfg.PublicBaseURL + "/ingress/" + clickup.Key
+	}
+	return clickup.New(clickup.Options{
+		Tokens:          clickup.VaultTokens(v),
+		BaseURL:         cfg.ClickUpAPIURL,
+		WebhookEndpoint: endpoint,
+	})
 }
 
 // newHandler is the whole routing table of the serve role.

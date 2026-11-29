@@ -71,7 +71,8 @@ type connections struct {
 	// locks serializes the lifecycle of one connection within this process: a completion and a
 	// deletion of the same connection that interleaved could each act on a subscription list the
 	// other was changing, and leave a webhook registered that no row records. It is per process
-	// only; see ADR 17 for what that leaves across replicas.
+	// only; see ADR 17 for what that leaves across replicas. Entries are never removed: there is
+	// at most one per authenticated tenant and registered provider, which is small for v0.1.
 	locks sync.Map // connKey to *sync.Mutex
 }
 
@@ -186,17 +187,23 @@ func (c *connections) withSubscriptions(ctx context.Context, t tenancy.ID, conn 
 //
 // Order matters, and none of it runs inside a transaction that is open across the provider's API:
 //
-//  1. The credential is checked and stored first, so a registration never runs with a credential
-//     the vault would not have kept.
-//  2. The registrar runs with what is registered already, so it can update in place.
-//  3. Every subscription it returns is written; a registration a row cannot hold is refused
+//  1. The credential is checked, and the one already stored, if any, is kept aside.
+//  2. The new credential is stored, so that the registrar and its Deregister read the one being
+//     registered with.
+//  3. The registrar runs with what is registered already, so it can update in place.
+//  4. Every subscription it returns is written; a registration a row cannot hold is refused
 //     there, by hub.Subscriptions.Register, with the error the caller is given.
-//  4. An existing subscription whose resource the registrar no longer returned (a workspace the
+//  5. An existing subscription whose resource the registrar no longer returned (a workspace the
 //     token can no longer see) is deregistered at the provider, then its row deleted.
-//  5. The connection becomes active.
+//  6. The connection becomes active.
 //
-// A failure part of the way leaves the connection as it was (pending stays pending), with the
-// credential stored, so completing again is the retry.
+// **Steps 2 to 4 are undone when any of them fails** (see rollback): every webhook the registrar
+// created in this call is deregistered and the row written for it deleted, and the credential kept
+// aside in step 1 is put back, or the new one revoked when there was none. A token the provider
+// refuses therefore never replaces one that works, and a registration the table refuses leaves no
+// webhook posting for a row that does not exist. Once step 4 has finished the new registration is
+// the connection's, so a failure in step 5 or 6 is answered as an error and not undone: completing
+// again finishes it.
 func (c *connections) complete(ctx context.Context, t tenancy.ID, key string, fields map[string]string) (Connection, error) {
 	e, err := c.lookup(key)
 	if err != nil {
@@ -211,35 +218,60 @@ func (c *connections) complete(ctx context.Context, t tenancy.ID, key string, fi
 	if err != nil {
 		return Connection{}, err
 	}
+	previous, hadPrevious, err := c.previousCredential(ctx, t, e.Key())
+	if err != nil {
+		return Connection{}, err
+	}
 	if err := c.vault.Store(ctx, t, e.Key(), cred); err != nil {
 		return Connection{}, fmt.Errorf("api: store the credential: %w", err)
 	}
+	rb := &rollback{c: c, t: t, key: e.Key(), previous: previous, hadPrevious: hadPrevious}
 
 	if r, ok := e.Provider().(provider.Registrar); ok {
+		rb.r = r
 		existing, err := c.subs.List(ctx, t, e.Key())
 		if err != nil {
-			return Connection{}, err
+			return Connection{}, rb.undo(ctx, err)
 		}
 		got, err := r.Register(ctx, t, cred, existing)
 		if err != nil {
-			return Connection{}, registrarError(err)
+			// The registrar removes what it created before it returns an error, so only the
+			// credential is put back here.
+			return Connection{}, rb.undo(ctx, registrarError(err))
 		}
-		kept := make(map[string]bool, len(got))
+		had := make(map[string]string, len(existing)) // resource to the webhook its row records
+		for _, s := range existing {
+			had[s.Resource] = s.External
+		}
+		for _, s := range got {
+			if ext, ok := had[s.Resource]; !ok || ext != s.External {
+				rb.created = append(rb.created, s)
+			}
+		}
 		for _, s := range got {
 			if s.Tenant != t || s.Provider != e.Key() {
 				// A registrar bug, and a dangerous one: a row for another tenant would be refused by
 				// row-level security, but a row for another provider would not.
-				return Connection{}, fmt.Errorf("%w: the registrar returned a subscription for another tenant or provider", ErrProvider)
+				return Connection{}, rb.undo(ctx, fmt.Errorf("%w: the registrar returned a subscription for another tenant or provider", ErrProvider))
 			}
+		}
+		kept := make(map[string]bool, len(got))
+		for _, s := range got {
 			// The id is always minted by Lawang (hub.Subscriptions.Register keeps an existing
 			// row's), never taken from a registrar or a request: subscriptions.id is a global key,
 			// and a chosen one that collided would tell the chooser another tenant holds it.
 			s.ID = ""
-			if _, err := c.subs.Register(ctx, s); err != nil {
-				return Connection{}, err
+			stored, err := c.subs.Register(ctx, s)
+			if err != nil {
+				return Connection{}, rb.undo(ctx, err)
+			}
+			if _, ok := had[s.Resource]; !ok {
+				rb.newRows = append(rb.newRows, stored.ID)
 			}
 			kept[s.Resource] = true
 		}
+		// The new registration is stored: from here on it is the connection's, and nothing is
+		// undone.
 		for _, s := range existing {
 			if kept[s.Resource] {
 				continue
@@ -258,6 +290,76 @@ func (c *connections) complete(ctx context.Context, t tenancy.ID, key string, fi
 		return Connection{}, fmt.Errorf("api: activate connection: %w", err)
 	}
 	return c.get(ctx, t, e.Key())
+}
+
+// previousCredential returns the credential stored for the connection, if there is one it can
+// read. A stored credential the vault can no longer open (another key, a damaged row) is treated
+// as none: it authenticates nothing, and connecting again is ADR 16's recovery for exactly that.
+// A vault that does not answer is an error, because putting back what was there would then be
+// impossible.
+func (c *connections) previousCredential(ctx context.Context, t tenancy.ID, key string) (vault.Credential, bool, error) {
+	prev, err := c.vault.Fetch(ctx, t, key)
+	switch {
+	case err == nil:
+		return prev, true, nil
+	case errors.Is(err, vault.ErrNotFound), errors.Is(err, vault.ErrWrongKey),
+		errors.Is(err, vault.ErrDecrypt), errors.Is(err, vault.ErrNotSealed):
+		return vault.Credential{}, false, nil
+	default:
+		return vault.Credential{}, false, fmt.Errorf("api: read the stored credential: %w", err)
+	}
+}
+
+// rollbackTimeout bounds the undoing of one failed completion. It runs on a context of its own,
+// because the request's own deadline is the commonest reason it is needed.
+const rollbackTimeout = 60 * time.Second
+
+// rollback is what a failed completion undoes: the webhooks the registrar created in this call,
+// the rows written for them, and the credential.
+type rollback struct {
+	c           *connections
+	r           provider.Registrar
+	t           tenancy.ID
+	key         string
+	previous    vault.Credential
+	hadPrevious bool
+	created     []provider.Subscription // returned by the registrar, and not an existing row unchanged
+	newRows     []string                // ids of the rows this call inserted
+}
+
+// undo reverses what the completion did and returns cause, with a word added for whatever could
+// not be reversed. Every step is tried, whatever the one before it did.
+func (rb *rollback) undo(ctx context.Context, cause error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+	defer cancel()
+	left := 0
+	// The webhooks first, while the vault still holds the credential they were created with, which
+	// is the one the registrar's Deregister reads.
+	for _, s := range rb.created {
+		if err := rb.r.Deregister(ctx, s); err != nil {
+			left++
+		}
+	}
+	for _, id := range rb.newRows {
+		if err := rb.c.subs.Delete(ctx, rb.t, id); err != nil && !errors.Is(err, hub.ErrNoSuchSubscription) {
+			left++
+		}
+	}
+	var err error
+	if rb.hadPrevious {
+		err = rb.c.vault.Store(ctx, rb.t, rb.key, rb.previous)
+	} else if err = rb.c.vault.Revoke(ctx, rb.t, rb.key); errors.Is(err, vault.ErrNotFound) {
+		err = nil
+	}
+	switch {
+	case left > 0 && err != nil:
+		return fmt.Errorf("%w (and %d webhooks or rows this call created, and the credential stored before, could not be put back)", cause, left)
+	case left > 0:
+		return fmt.Errorf("%w (and %d webhooks or rows this call created could not be removed again: check the provider's webhook list)", cause, left)
+	case err != nil:
+		return fmt.Errorf("%w (and the credential stored before could not be put back)", cause)
+	}
+	return cause
 }
 
 // remove deletes a connection: every subscription is deregistered at the provider and then its row

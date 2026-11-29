@@ -70,14 +70,27 @@ credential per tenant and provider. Its state is `pending` (created, waiting for
 | `DELETE /v1/connections/{provider}` | deregisters every subscription at the provider, deletes each row after its webhook, revokes the credential, deletes the connection |
 
 **Completing is in that order and holds no transaction across the provider's API.** The
-credential is checked (`vault.NewCredential`) and stored first, so a registration never runs with
-one the vault would not have kept. The registrar is handed what is registered already and returns
-what should be. Every returned subscription is written through `hub.Subscriptions.Register`, which
-updates in place on (tenant, provider, resource). An existing subscription whose resource the
-registrar no longer returned (a workspace the token can no longer see) is deregistered at the
-provider and then its row deleted. Then the connection becomes active. A failure part of the way
-leaves the connection in the state it had, with the credential stored, so completing again is the
-retry.
+credential is checked (`vault.NewCredential`), the one already stored is kept aside, and the new
+one is stored, so that the registrar and its `Deregister` read the credential being registered
+with. The registrar is handed what is registered already and returns what should be. Every
+returned subscription is written through `hub.Subscriptions.Register`, which updates in place on
+(tenant, provider, resource). An existing subscription whose resource the registrar no longer
+returned (a workspace the token can no longer see) is deregistered at the provider and then its row
+deleted. Then the connection becomes active.
+
+**A completion that fails before its rows are all written is undone** (added in the round 1 review
+of #73, which found the two ways the first version broke a connection). Every webhook the registrar
+created in this call is deregistered and the row written for it deleted, so a row the table refuses
+(`ErrSubscriptionConflict`, a database error, the request's deadline) never leaves a webhook
+posting deliveries no row records, and the retry does not meet it as a duplicate. The credential
+kept aside is put back, or the new one revoked when there was none, so **a token the provider
+refuses never replaces one that works**: re-running `lawang connect` with a mistyped token is a
+400 that leaves the connection, its hydration and its deletion as they were. The rows and webhooks
+that come back unchanged from an update in place are not this call's and are left alone. The undo
+runs on a context of its own (60 seconds), because the request's deadline is its commonest cause,
+and says so in the error if any of it could not be done. Once every row is written the new
+registration is the connection's: a failure in the stale-workspace step or the activation is
+answered as an error and not undone, and completing again finishes it.
 
 **Deleting stops at the first deregistration the provider refuses**, with everything not yet
 removed left in place, including the credential the next attempt needs. A row is never deleted
@@ -108,8 +121,26 @@ which ClickUp documents for create and for update; an answer without one is refu
 stored, because an empty secret verifies nothing.
 
 A registration that fails part of the way (one request per workspace) deletes the webhooks that
-call created before it returns the error, and says so if it could not. A webhook it only updated is
-left, because its row still records it.
+call created before it returns the error, on a context of its own, and says so if it could not. A
+webhook it only updated is left, because its row still records it.
+
+**The registrar waits for the rate limiter; hydration does not.** The ClickUp client's token bucket
+(100 a minute, a burst of 10) refuses hydration at once when it is empty, because a waiting
+hydration would sit on a claimed row's lease (ADR 15). The first version of the registrar took the
+same refusal, so a token with more than ten workspaces could not be connected and the cleanup
+deletes were refused too, leaving webhooks behind. Registration and its cleanup now wait for a
+token, bounded by their context, and spend the same budget, so ClickUp's per-token limit still
+holds. What that leaves: with an empty bucket a registration costs about 0.6 seconds a request,
+so one covering more than about 45 workspaces does not finish inside the API's 25 second request
+deadline. It then fails and its cleanup removes what it created; it does not leave anything behind.
+
+**The ClickUp API URL is configuration** (`LAWANG_CLICKUP_API_URL`, default
+`https://api.clickup.com`), so that a test stack (B27) can point `serve` at a fake ClickUp. It is
+held to an origin and to https, because it receives every tenant's ClickUp token. Plain http is
+accepted only with `LAWANG_INSECURE_PROVIDER_APIS=true`, in any environment, and `serve` logs a
+warning at start while it is set. It is a variable of its own rather than tied to
+`LAWANG_ENV=development` because the compose stack runs in production mode, and a switch that names
+what it costs is harder to set by accident than an environment that relaxes several things at once.
 
 **The subscription id is always Lawang's.** The operator API takes none from a request and clears
 any a registrar sets, so `hub.Subscriptions.Register` mints one or keeps the existing row's. That
@@ -181,8 +212,12 @@ records. It needs two operators racing on one tenant, and the fix (an advisory l
 - An operator credential is a new kind of secret, and it is the one that decides the tenant. It
   is printed once, by a command, on stdout; it is never logged, and the database cannot give it
   back.
-- `lawang_resolver` now reads two tables. Both grants are column-level and read-only, and both are
-  named in the test that fails on any other.
+- `lawang_resolver` now reads two tables. Both grants are column-level and read-only, and every
+  column either helper role can reach is named in `TestHelperRolesReachOnlyTheColumnsTheDesignNames`,
+  which fails on any other (added in review: the table-level test alone let a table-wide grant pass).
+- `clickuptest` refuses a second webhook for one endpoint on one workspace whatever the tenant. If
+  ClickUp does the same, two tenants of one deployment cannot both connect one workspace, because
+  both would register the same `/ingress/clickup` endpoint. That is a question for the live check.
 - A registrar implementation has the existing rows to work from, so B19's Slack registrar and the
   renewal sweep start from the same shape.
 - `serve` needs `LAWANG_VAULT_KEY` for the reason it always has, and now uses it.

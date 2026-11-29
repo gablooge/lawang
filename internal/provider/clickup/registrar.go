@@ -195,7 +195,7 @@ func (a *api) teams(ctx context.Context, token string) ([]string, error) {
 			ID string `json:"id"`
 		} `json:"teams"`
 	}
-	if err := a.get(ctx, token, apiPrefix+"/team", nil, &answer); err != nil {
+	if err := a.get(ctx, wait, token, apiPrefix+"/team", nil, &answer); err != nil {
 		return nil, err
 	}
 	if len(answer.Teams) > maxTeams {
@@ -229,10 +229,10 @@ func (a *api) writeWebhook(ctx context.Context, token, method, path string, req 
 		return webhook{}, fmt.Errorf("%w: the request could not be encoded", ErrAPI)
 	}
 	var wh webhook
-	err = a.do(ctx, token, method, path, nil, body, &wh)
+	err = a.do(ctx, wait, token, method, path, nil, body, &wh)
 	return wh, err
 }
 
 func (a *api) deleteWebhook(ctx context.Context, token, id string) error {
-	return a.do(ctx, token, http.MethodDelete, apiPrefix+"/webhook/"+url.PathEscape(id), nil, nil, nil)
+	return a.do(ctx, wait, token, http.MethodDelete, apiPrefix+"/webhook/"+url.PathEscape(id), nil, nil, nil)
 }

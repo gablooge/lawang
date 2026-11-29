@@ -123,6 +123,8 @@ func TestLoadErrorsNeverEchoAnyValue(t *testing.T) {
 		"LAWANG_LOG_FORMAT",
 		"LAWANG_PUBLIC_BASE_URL",
 		"LAWANG_VAULT_KEY",
+		"LAWANG_CLICKUP_API_URL",
+		"LAWANG_INSECURE_PROVIDER_APIS",
 	}
 
 	for _, name := range validated {
@@ -282,6 +284,7 @@ var validSamples = map[string][]string{
 	"LAWANG_DATABASE_URL":    {"postgres://app@db/lawang", "postgresql://app@db:5432/lawang"},
 	"LAWANG_LISTEN_ADDR":     {":9000", "127.0.0.1:9000"},
 	"LAWANG_PUBLIC_BASE_URL": {"https://lawang.example.test", "https://lawang.example.test/prefix"},
+	"LAWANG_CLICKUP_API_URL": {"https://clickup.example.test:8443"},
 	"LAWANG_VAULT_KEY":       {testVaultKey, otherTestVaultKey},
 }
 
@@ -399,6 +402,12 @@ func TestVariablesStateTheDefaultsLoadApplies(t *testing.T) {
 	if got := doc["LAWANG_LOG_FORMAT"]; got != wantFormat {
 		t.Errorf("LAWANG_LOG_FORMAT: documented default %q, Load applies %q", got, wantFormat)
 	}
+	if got := doc["LAWANG_CLICKUP_API_URL"]; got != prod.ClickUpAPIURL || got != dev.ClickUpAPIURL {
+		t.Errorf("LAWANG_CLICKUP_API_URL: documented default %q, Load applies %q and %q", got, prod.ClickUpAPIURL, dev.ClickUpAPIURL)
+	}
+	if got := doc["LAWANG_INSECURE_PROVIDER_APIS"]; got != "false" || prod.InsecureProviderAPIs || dev.InsecureProviderAPIs {
+		t.Errorf("LAWANG_INSECURE_PROVIDER_APIS: documented default %q, want false in every environment", got)
+	}
 	if got := doc["LAWANG_DATABASE_URL"]; !strings.Contains(got, "required in production") {
 		t.Errorf("LAWANG_DATABASE_URL: the documented default %q does not say production has none", got)
 	}
@@ -467,7 +476,7 @@ func TestVariablesStateTheValuesLoadAccepts(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"LAWANG_ENV", "LAWANG_LOG_LEVEL", "LAWANG_LOG_FORMAT"} {
+	for _, name := range []string{"LAWANG_ENV", "LAWANG_LOG_LEVEL", "LAWANG_LOG_FORMAT", "LAWANG_INSECURE_PROVIDER_APIS"} {
 		if !enumerated[name] {
 			t.Errorf("%s is an enumeration in Load, but Variables does not list its values", name)
 		}
@@ -754,5 +763,48 @@ func TestLoadCarriesThePublicBaseURLThrough(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "LAWANG_PUBLIC_BASE_URL") {
 		t.Fatalf("the refusal does not name the variable: %v", err)
+	}
+}
+
+// TestTheClickUpAPIURLIsAnOriginAndHTTPSUnlessAskedOtherwise. Every request to that URL carries a
+// tenant's ClickUp token, so it is held to an origin, and plain http needs the one variable that
+// says so by name, in development as much as in production.
+func TestTheClickUpAPIURLIsAnOriginAndHTTPSUnlessAskedOtherwise(t *testing.T) {
+	base := map[string]string{"LAWANG_DATABASE_URL": "postgres://app@db/lawang", "LAWANG_VAULT_KEY": testVaultKey}
+	load := func(extra map[string]string) (Config, error) {
+		m := maps.Clone(base)
+		maps.Copy(m, extra)
+		return Load(env(m))
+	}
+	for raw, want := range map[string]string{
+		"https://clickup.example.test":      "https://clickup.example.test",
+		"https://clickup.example.test/":     "https://clickup.example.test",
+		"https://clickup.example.test:8443": "https://clickup.example.test:8443",
+	} {
+		cfg, err := load(map[string]string{"LAWANG_CLICKUP_API_URL": raw})
+		if err != nil || cfg.ClickUpAPIURL != want {
+			t.Errorf("%s: got %q, %v, want %q", raw, cfg.ClickUpAPIURL, err, want)
+		}
+	}
+	for _, raw := range []string{
+		"http://fake-clickup:8080", "ftp://clickup.example.test", "clickup.example.test",
+		"https://user:pw@clickup.example.test", "https://clickup.example.test/api/v2",
+		"https://clickup.example.test?x=1", "https://clickup.example.test#f", "https://", "https://clickup.example.test?",
+	} {
+		for _, envName := range []string{"production", "development"} {
+			if _, err := load(map[string]string{"LAWANG_ENV": envName, "LAWANG_CLICKUP_API_URL": raw}); err == nil ||
+				!strings.Contains(err.Error(), "LAWANG_CLICKUP_API_URL") {
+				t.Errorf("%s in %s: err = %v, want a refusal naming the variable", raw, envName, err)
+			} else {
+				assertNoSecret(t, "error", strings.ReplaceAll(err.Error(), "LAWANG_CLICKUP_API_URL", ""))
+			}
+		}
+	}
+	cfg, err := load(map[string]string{"LAWANG_CLICKUP_API_URL": "http://fake-clickup:8080", "LAWANG_INSECURE_PROVIDER_APIS": "true"})
+	if err != nil || cfg.ClickUpAPIURL != "http://fake-clickup:8080" || !cfg.InsecureProviderAPIs {
+		t.Errorf("http with the switch set: %+v, %v, want it accepted", cfg, err)
+	}
+	if _, err := load(map[string]string{"LAWANG_CLICKUP_API_URL": "http://fake-clickup:8080", "LAWANG_INSECURE_PROVIDER_APIS": "false"}); err == nil {
+		t.Error("http was accepted with the switch set to false")
 	}
 }

@@ -245,6 +245,61 @@ func TestM2ReRegisteringDoesNotDuplicateTheSubscription(t *testing.T) {
 	}
 }
 
+// TestM2ARegistrationTheTableRefusesLeavesNoWebhookAtClickUp. ClickUp has created the webhook by
+// the time its row is written, so a row the table refuses must take the webhook with it: one left
+// behind posts deliveries that no row records, and against this fake (as possibly against ClickUp)
+// it also refuses the retry as a duplicate.
+func TestM2ARegistrationTheTableRefusesLeavesNoWebhookAtClickUp(t *testing.T) {
+	t.Parallel()
+	e := setupM2(t)
+	// A row of this tenant already carrying the webhook id the fake will mint next, on another
+	// workspace, which subscriptions_one_registration_per_tenant refuses beside the new row.
+	conn, err := pgx.Connect(e.ctx, e.tdb.AdminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(e.ctx) }()
+	if _, err := conn.Exec(e.ctx, `INSERT INTO lawang.subscriptions (id, tenant_id, provider, resource, workspace_id, external_id, secret)
+		VALUES ('01JBLOCKINGROWAAAAAAAAAAAA', $1, 'clickup', 'another-workspace', '', 'wh-0001', '\x01')`, m2Tenant.String()); err != nil {
+		t.Fatal(err)
+	}
+	e.mustCall(http.MethodPost, "/v1/connections", operator.CreateRequest{Provider: clickup.Key}, http.StatusCreated)
+	e.mustCall(http.MethodPost, "/v1/connections/clickup/complete",
+		operator.CompleteRequest{Credential: map[string]string{clickup.TokenField: m2ClickUpAuth}}, http.StatusConflict)
+	if hooks := e.clickup.Webhooks(); len(hooks) != 0 {
+		t.Errorf("ClickUp holds %v, and no row records them", hooks)
+	}
+	if n := e.clickup.Count(http.MethodDelete, "/api/v2/webhook/wh-0001"); n != 1 {
+		t.Errorf("the created webhook was deleted %d times, want once", n)
+	}
+
+	// Once the collision is gone the retry completes, and ClickUp holds exactly the webhook a row
+	// records.
+	if _, err := conn.Exec(e.ctx, `DELETE FROM lawang.subscriptions WHERE id = '01JBLOCKINGROWAAAAAAAAAAAA'`); err != nil {
+		t.Fatal(err)
+	}
+	e.connect()
+	hooks, rows := e.clickup.Webhooks(), e.rows()
+	if len(hooks) != 1 || len(rows) != 1 || rows[0].External != hooks[0].ID {
+		t.Errorf("after the retry ClickUp holds %v and the table %v, want one webhook its row records", hooks, rows)
+	}
+}
+
+// TestM2AMistypedTokenLeavesTheConnectionWorking. Re-running "lawang connect" with a token ClickUp
+// refuses is answered 400 and changes nothing: the vault keeps the token that works, so the
+// connection can still be deleted, and deleting it still reaches ClickUp.
+func TestM2AMistypedTokenLeavesTheConnectionWorking(t *testing.T) {
+	t.Parallel()
+	e := setupM2(t)
+	e.connect()
+	e.mustCall(http.MethodPost, "/v1/connections/clickup/complete",
+		operator.CompleteRequest{Credential: map[string]string{clickup.TokenField: "pk_mistyped"}}, http.StatusBadRequest)
+	e.mustCall(http.MethodDelete, "/v1/connections/clickup", nil, http.StatusOK)
+	if hooks := e.clickup.Webhooks(); len(hooks) != 0 {
+		t.Errorf("ClickUp still holds %v after the connection was deleted", hooks)
+	}
+}
+
 // TestM2ADeliveryForTheRegisteredWebhookIsStored closes the loop the registrar exists for: the row
 // it wrote carries the webhook id a delivery names and the secret ClickUp signs with, so a signed
 // delivery is stored for the tenant and a forged one is not.

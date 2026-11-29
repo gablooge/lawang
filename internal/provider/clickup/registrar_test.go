@@ -191,6 +191,78 @@ func TestRegisterRefusesAWorkspaceListItCannotUse(t *testing.T) {
 	}
 }
 
+// TestMoreWorkspacesThanTheBurstAreAllRegistered. The rate limiter refuses hydration above its
+// burst, and the registrar shares it, so a registrar that took the same refusal could not connect a
+// token with more workspaces than DefaultBurst, and could not clean up after itself either. It
+// waits instead, under the default limiter, and spends the same budget.
+func TestMoreWorkspacesThanTheBurstAreAllRegistered(t *testing.T) {
+	t.Parallel()
+	teams := make([]string, clickup.DefaultBurst+2)
+	for i := range teams {
+		teams[i] = fmt.Sprintf("8%03d", i)
+	}
+	p, fake := newRegistrar(t, regEndpoint, teams...)
+	subs := register(t, p, nil)
+	if len(subs) != len(teams) || len(fake.Webhooks()) != len(teams) {
+		t.Fatalf("%d subscriptions and %d webhooks for %d workspaces", len(subs), len(fake.Webhooks()), len(teams))
+	}
+	for _, s := range subs {
+		if err := p.Deregister(context.Background(), s); err != nil {
+			t.Fatalf("Deregister after the burst is spent: %v", err)
+		}
+	}
+	if len(fake.Webhooks()) != 0 {
+		t.Errorf("%d webhooks are left", len(fake.Webhooks()))
+	}
+}
+
+// TestACleanupAfterTheBurstIsNotRefused is the other half: a registration that fails once the
+// bucket is empty still deletes every webhook it created, because the cleanup waits for the
+// limiter rather than taking its refusal.
+func TestACleanupAfterTheBurstIsNotRefused(t *testing.T) {
+	t.Parallel()
+	teams := make([]string, clickup.DefaultBurst+2)
+	for i := range teams {
+		teams[i] = fmt.Sprintf("8%03d", i)
+	}
+	p, fake := newRegistrar(t, regEndpoint, teams...)
+	fake.Refuse(http.MethodPost, "/api/v2/team/"+teams[len(teams)-1]+"/webhook", http.StatusInternalServerError)
+	if _, err := p.Register(context.Background(), testTenant, credential(t, map[string]string{"token": regToken}), nil); err == nil ||
+		strings.Contains(err.Error(), "could not be removed") {
+		t.Fatalf("err = %v, want the refusal and a cleanup that removed everything", err)
+	}
+	if hooks := fake.Webhooks(); len(hooks) != 0 {
+		t.Errorf("%d webhooks are left at ClickUp after the cleanup", len(hooks))
+	}
+}
+
+// TestTheCleanupOutlivesTheCallersContext. The registration runs under the request's deadline,
+// and the failure that most often ends one is that deadline. The cleanup runs on a context of its
+// own, so a webhook created before the caller gave up is still deleted.
+func TestTheCleanupOutlivesTheCallersContext(t *testing.T) {
+	t.Parallel()
+	p, fake := newRegistrar(t, regEndpoint, "9001", "9002")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	second := "POST /api/v2/team/9002/webhook"
+	fake.OnRequest(func(call string) {
+		if call == second {
+			cancel()
+		}
+	})
+	fake.Refuse(http.MethodPost, "/api/v2/team/9002/webhook", http.StatusInternalServerError)
+
+	if _, err := p.Register(ctx, testTenant, credential(t, map[string]string{"token": regToken}), nil); err == nil {
+		t.Fatal("Register succeeded after its context was cancelled")
+	}
+	if ctx.Err() == nil {
+		t.Fatal("the context was never cancelled, so this proves nothing")
+	}
+	if hooks := fake.Webhooks(); len(hooks) != 0 {
+		t.Errorf("ClickUp still holds %v: the cleanup ran on the caller's dead context", hooks)
+	}
+}
+
 func TestAFailedRegistrationRemovesTheWebhooksItCreated(t *testing.T) {
 	t.Parallel()
 	p, fake := newRegistrar(t, regEndpoint, "9001", "9002")

@@ -136,15 +136,37 @@ func absoluteHTTP(s string) bool {
 //
 // path is built from segments this package escaped, and query from url.Values, so nothing a
 // delivery carries can reach the URL as anything but one path segment or one parameter value.
-func (a *api) get(ctx context.Context, token, path string, query url.Values, out any) error {
-	return a.do(ctx, token, http.MethodGet, path, query, nil, out)
+func (a *api) get(ctx context.Context, p pacing, token, path string, query url.Values, out any) error {
+	return a.do(ctx, p, token, http.MethodGet, path, query, nil, out)
 }
+
+// pacing is what a request does when the rate limiter has no token for it.
+type pacing int
+
+const (
+	// refuse answers ErrRateLimited at once. It is hydration's, which runs on a drain goroutine
+	// holding a claimed row on a lease and has the retry ladder to pace it (see limiter).
+	refuse pacing = iota + 1
+	// wait blocks until a token is free or the context is done. It is the registrar's: a
+	// registration is one request per workspace, made while an operator waits for the answer, and
+	// refusing half of them would leave the other half's webhooks at ClickUp with no row. Its
+	// cleanup waits too, on a context of its own, so the limiter can never be why a webhook is
+	// left behind. Waiting still spends the shared budget, so ClickUp's per-token limit holds.
+	wait
+)
 
 // do makes one request and decodes its body into out, which may be nil for a call whose answer
 // carries nothing this package reads. body is JSON this package encoded, or nil.
-func (a *api) do(ctx context.Context, token, method, path string, query url.Values, body []byte, out any) error {
-	if !a.limiter.allow() {
-		return ErrRateLimited
+func (a *api) do(ctx context.Context, p pacing, token, method, path string, query url.Values, body []byte, out any) error {
+	switch p {
+	case wait:
+		if err := a.limiter.wait(ctx); err != nil {
+			return fmt.Errorf("%w: waiting for the rate limiter: %w", ErrAPI, err)
+		}
+	default:
+		if !a.limiter.allow() {
+			return ErrRateLimited
+		}
 	}
 	u := a.base + path
 	if len(query) > 0 {
@@ -220,7 +242,7 @@ func (a *api) do(ctx context.Context, token, method, path string, query url.Valu
 // task fetches one task (https://developer.clickup.com/reference/gettask).
 func (a *api) task(ctx context.Context, token, taskID string) (task, error) {
 	var t task
-	err := a.get(ctx, token, apiPrefix+"/task/"+url.PathEscape(taskID), nil, &t)
+	err := a.get(ctx, refuse, token, apiPrefix+"/task/"+url.PathEscape(taskID), nil, &t)
 	return t, err
 }
 
@@ -237,7 +259,7 @@ func (a *api) comment(ctx context.Context, token, taskID, commentID string) (com
 		var answer struct {
 			Comments []comment `json:"comments"`
 		}
-		if err := a.get(ctx, token, path, query, &answer); err != nil {
+		if err := a.get(ctx, refuse, token, path, query, &answer); err != nil {
 			return comment{}, err
 		}
 		for _, c := range answer.Comments {
@@ -297,6 +319,12 @@ func newLimiter(perMinute, burst int, now func() time.Time) (*limiter, error) {
 
 // allow takes one token and reports whether there was one.
 func (l *limiter) allow() bool {
+	_, ok := l.take()
+	return ok
+}
+
+// take takes one token if there is one. When there is not, it says how long until there will be.
+func (l *limiter) take() (time.Duration, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -305,8 +333,28 @@ func (l *limiter) allow() bool {
 		l.tokens = min(l.burst, l.tokens+float64(elapsed)/float64(l.perToken))
 	}
 	if l.tokens < 1 {
-		return false
+		return time.Duration((1 - l.tokens) * float64(l.perToken)), false
 	}
 	l.tokens--
-	return true
+	return 0, true
+}
+
+// wait takes one token, sleeping until one is free, or returns the context's error. It never
+// waits past what one token takes to refill, then asks again, because another caller may have
+// taken the token it was waiting for. It sleeps on the real clock: Options.Now moves the bucket,
+// not the sleep, so a test that freezes the clock must not use a waiting call.
+func (l *limiter) wait(ctx context.Context) error {
+	for {
+		d, ok := l.take()
+		if ok {
+			return nil
+		}
+		t := time.NewTimer(max(d, time.Millisecond))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
 }

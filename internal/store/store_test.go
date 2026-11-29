@@ -832,8 +832,9 @@ func TestEveryPolicySaysWhatTheDesignSaysItSays(t *testing.T) {
 // role may touch, and that is a grant, which no test watched until now. The two helper roles exist
 // to do one narrow thing each: lawang_resolver reads six columns of subscriptions across tenants
 // and two of operator_credentials, because deriving the tenant (of a delivery, of a /v1 request)
-// is its whole job, and lawang_worker reads and updates a few columns of outbox. Every other table in the schema must be closed to
-// both of them, and redaction_map is the sharpest case: it holds, by construction, the personal
+// is its whole job, and lawang_worker reads and updates a few columns of outbox. Every other table
+// in the schema must be closed to both of them, and redaction_map is the sharpest case: it holds,
+// by construction, the personal
 // data that masking took out of records, and one grant on it would hand whoever holds a helper
 // role every tenant's values at once.
 //
@@ -841,8 +842,9 @@ func TestEveryPolicySaysWhatTheDesignSaysItSays(t *testing.T) {
 // list fails. A migration that grants something new has to say so in this table, where a reviewer
 // sees it, rather than passing every test in the repository in silence.
 func TestHelperRolesHoldOnlyTheGrantsTheDesignNames(t *testing.T) {
-	// role, table, privilege. Both grants in the schema today are column-level, and
+	// role, table, privilege. Every grant in the schema today is column-level, and
 	// has_any_column_privilege is what sees one, so a grant cannot hide behind a column list.
+	// Which columns is TestHelperRolesReachOnlyTheColumnsTheDesignNames, below.
 	allowed := map[string]string{
 		"lawang_resolver/subscriptions/SELECT": "deriving the tenant is the resolver's whole job, six columns, read only (migration 00003)",
 		"lawang_resolver/operator_credentials/SELECT": "the tenant of a /v1 request, from the hash of its token: two columns, " +
@@ -895,6 +897,77 @@ func TestHelperRolesHoldOnlyTheGrantsTheDesignNames(t *testing.T) {
 		for key, why := range allowed {
 			if !held[key] {
 				t.Errorf("%s is not granted: %s", key, why)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestHelperRolesReachOnlyTheColumnsTheDesignNames is the column half of the test above. That one
+// asks which tables a helper role may touch at all, and a grant that names the right table but
+// every column of it passes it: a table-wide SELECT on operator_credentials, or a later migration
+// that adds a sealed column to subscriptions and lets the resolver read it with the rest. So every
+// column each role can reach is listed here, through has_column_privilege, which answers for a
+// table-wide grant and a column-level one alike, and anything not on the list fails.
+func TestHelperRolesReachOnlyTheColumnsTheDesignNames(t *testing.T) {
+	allowed := map[string]bool{}
+	for _, g := range []struct {
+		role, table, priv string
+		columns           []string
+	}{
+		// Deriving a delivery's tenant (migration 00003).
+		{"lawang_resolver", "subscriptions", "SELECT", []string{"id", "tenant_id", "provider", "workspace_id", "external_id", "secret"}},
+		// Deriving a /v1 request's tenant from the hash of its token (migration 00008, ADR 17).
+		{"lawang_resolver", "operator_credentials", "SELECT", []string{"token_hash", "tenant_id"}},
+		// Claiming and leasing outbox rows (migration 00002).
+		{"lawang_worker", "outbox", "SELECT", []string{"id", "seq", "tenant_id", "is_head", "attempts", "due_at"}},
+		{"lawang_worker", "outbox", "UPDATE", []string{"attempts", "lease_until", "lease_token"}},
+	} {
+		for _, c := range g.columns {
+			allowed[g.role+"/"+g.table+"."+c+"/"+g.priv] = true
+		}
+	}
+
+	db := open(t, "")
+	ctx := testCtx(t)
+	err := db.Tx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT r.rolname, c.relname, a.attname, p.priv
+			  FROM pg_class c
+			  JOIN pg_namespace n ON n.oid = c.relnamespace
+			  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+			 CROSS JOIN (VALUES ('lawang_resolver'), ('lawang_worker')) AS r(rolname)
+			 CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('REFERENCES')) AS p(priv)
+			 WHERE n.nspname = $1
+			   AND c.relkind IN ('r', 'p')
+			   AND has_column_privilege(r.rolname, c.oid, a.attnum, p.priv)
+			 ORDER BY 1, 2, 3, 4`, store.Schema)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		held := map[string]bool{}
+		for rows.Next() {
+			var role, table, column, priv string
+			if err := rows.Scan(&role, &table, &column, &priv); err != nil {
+				return err
+			}
+			key := role + "/" + table + "." + column + "/" + priv
+			held[key] = true
+			if !allowed[key] {
+				t.Errorf("%s may %s %s.%s, and nothing in the design says it should: narrow the grant to "+
+					"the columns it needs, or add the column here with the reason", role, priv, table, column)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for key := range allowed {
+			if !held[key] {
+				t.Errorf("%s is not granted, and the program needs it", key)
 			}
 		}
 		return nil
