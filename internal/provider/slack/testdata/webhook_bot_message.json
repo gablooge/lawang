@@ -1,0 +1,27 @@
+{
+    "token": "PLACEHOLDERVERIFICATIONTOKEN",
+    "team_id": "T0PLACEHOLD",
+    "api_app_id": "A0PLACEHOLD",
+    "event": {
+        "type": "message",
+        "subtype": "bot_message",
+        "channel": "G0PLACEPRIV",
+        "bot_id": "B0PLACEBOT",
+        "username": "placeholder-deploy-bot",
+        "text": "Placeholder text a bot posted.",
+        "ts": "1752064600.000500",
+        "event_ts": "1752064600.000500",
+        "channel_type": "group"
+    },
+    "type": "event_callback",
+    "authorizations": [
+        {
+            "team_id": "T0PLACEHOLD",
+            "user_id": "U0PLACEBOT",
+            "is_bot": true,
+            "is_enterprise_install": false
+        }
+    ],
+    "event_id": "Ev0PLACEHOLD5",
+    "event_time": 1752064600
+}

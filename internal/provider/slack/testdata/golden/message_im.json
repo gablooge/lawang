@@ -1,0 +1,35 @@
+[
+  {
+    "format": "lawang.record/v1",
+    "id": "rec_7c6511f376d826f6e158522c2b3b5535",
+    "op": "upsert",
+    "source": "slack",
+    "kind": "message",
+    "external_id": "slack:D0PLACEDM1:1752064300.000100",
+    "version": "1752064300.000100",
+    "supersedes": null,
+    "occurred_at": "2025-07-09T12:31:40Z",
+    "title": "",
+    "text": "Placeholder text of a direct message.",
+    "author": {
+      "id": "U0PLACEBEN",
+      "display": "placeholder-display"
+    },
+    "container": {
+      "kind": "channel",
+      "id": "D0PLACEDM1"
+    },
+    "visibility": {
+      "scope": "slack:channel:D0PLACEDM1",
+      "audience": "direct"
+    },
+    "origin": {
+      "automation": false,
+      "untrusted": false
+    },
+    "edges": {
+      "reply_parent": null
+    },
+    "meta": {}
+  }
+]
