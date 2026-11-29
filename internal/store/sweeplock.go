@@ -49,9 +49,11 @@ const (
 // A session lock lives as long as its session, and the two ends of a session can disagree about
 // whether it is alive:
 //
-//   - The holder finds out that its connection stopped answering within twice this: the next
-//     ping starts at most one check after the connection went quiet, and is given one check to
-//     answer. Its work is then cancelled with ErrSweepLockLost.
+//   - The holder finds out that its connection stopped answering within about twice this: the
+//     next ping starts at most one check after the connection went quiet, and is given one check
+//     to answer. A ping can also wait behind a TryConnectionLock query on the same session, which
+//     is given one check as well, so the worst case is three checks. Its work is then cancelled
+//     with ErrSweepLockLost.
 //   - The server releases the lock of a holder it no longer hears from within three times this,
 //     because the lock's session is given an idle_session_timeout of three checks and the holder
 //     pings every check. Without that, a partitioned holder's session (packets dropped, the socket
@@ -67,11 +69,18 @@ const DefaultSweepLockCheck = 5 * time.Second
 // holding its lock stopped answering. Another replica may be running the same sweep by then.
 var ErrSweepLockLost = errors.New("store: the sweep lock was lost")
 
+// ErrConnectionLockLost is what WithConnectionLock returns when the session holding a
+// connection's lock stopped answering part of the way through fn: a renewal of the connection may
+// have started meanwhile, and fn's work was cut off. What fn does (a deletion) must be safe to
+// run again, and the caller says so.
+var ErrConnectionLockLost = errors.New("store: the connection lock was lost")
+
 // Session is the connection a held session lock lives on, as a running pass sees it: it can take
 // further locks on the same session, which are released with it (TryConnectionLock).
 type Session struct {
-	mu   sync.Mutex
-	conn *pgx.Conn
+	mu    sync.Mutex
+	conn  *pgx.Conn
+	check time.Duration
 }
 
 // ConnectionKey is the second half of the advisory lock key of one tenant's connection to one
@@ -86,13 +95,20 @@ func ConnectionKey(t tenancy.ID, provider string) int32 {
 // TryConnectionLock takes the lock of one tenant's connection to one provider on this session,
 // unless another session holds it, and returns how to release it. While it is held, the operator
 // API cannot delete that connection (WithConnectionLock waits for it), which is what keeps a
-// renewal and a deletion of one connection from interleaving (ADR 20, decision 4). A lock the
-// release fails to give back is released with the session at the end of the pass.
+// renewal and a deletion of one connection from interleaving while this session lives (ADR 20,
+// decision 4). A lock the release fails to give back is released with the session at the end of
+// the pass.
+//
+// The query is given one check to answer, like a ping, because it holds the session's mutex and
+// the pings wait for it: a session that hangs here is noticed within the bound
+// DefaultSweepLockCheck states, and not after the caller's own deadline.
 func (s *Session) TryConnectionLock(ctx context.Context, t tenancy.ID, provider string) (release func(), ok bool, err error) {
 	key := ConnectionKey(t, provider)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1::int4, $2::int4)", connectionLockClass, key).Scan(&ok); err != nil {
+	qctx, cancel := context.WithTimeout(ctx, s.check)
+	defer cancel()
+	if err := s.conn.QueryRow(qctx, "SELECT pg_try_advisory_lock($1::int4, $2::int4)", connectionLockClass, key).Scan(&ok); err != nil {
 		return nil, false, fmt.Errorf("store: connection lock: %w", scrub(ctx, err))
 	}
 	if !ok {
@@ -139,12 +155,16 @@ func (db *DB) WithSweepLock(ctx context.Context, lock SweepLock, check time.Dura
 // WithConnectionLock runs fn holding the lock of one tenant's connection to one provider, waiting
 // for it as long as ctx allows. The operator API takes it around deleting a connection, so that a
 // renewal of one of its subscriptions (which takes it with TryConnectionLock) is either finished
-// before the deletion reads what to deregister, or never starts. It is held on a session of its own
-// and checked like a sweep's (DefaultSweepLockCheck); fn's context is cancelled with
-// ErrSweepLockLost if that session stops answering.
-func (db *DB) WithConnectionLock(ctx context.Context, t tenancy.ID, provider string, fn func(ctx context.Context) error) error {
-	_, err := db.holdSessionLock(ctx, connectionLockClass, ConnectionKey(t, provider), true, 0,
+// before the deletion reads what to deregister, or does not start, for as long as both sessions
+// live. A session lost in the middle of a renewal frees the lock under it (ADR 20, decision 4). It is held on a session of its own and checked like a sweep's (DefaultSweepLockCheck),
+// with check as the interval (DefaultSweepLockCheck when zero); if that session stops answering,
+// fn's context is cancelled and the answer is ErrConnectionLockLost.
+func (db *DB) WithConnectionLock(ctx context.Context, t tenancy.ID, provider string, check time.Duration, fn func(ctx context.Context) error) error {
+	_, err := db.holdSessionLock(ctx, connectionLockClass, ConnectionKey(t, provider), true, check,
 		func(ctx context.Context, _ *Session) error { return fn(ctx) })
+	if errors.Is(err, ErrSweepLockLost) {
+		return fmt.Errorf("%w: %w", ErrConnectionLockLost, err)
+	}
 	return err
 }
 
@@ -187,7 +207,7 @@ func (db *DB) holdSessionLock(ctx context.Context, class, key int32, wait bool, 
 		return false, nil
 	}
 
-	session := &Session{conn: conn}
+	session := &Session{conn: conn, check: check}
 	pass, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stop := make(chan struct{})
@@ -196,20 +216,24 @@ func (db *DB) holdSessionLock(ctx context.Context, class, key int32, wait bool, 
 		ticker := time.NewTicker(check)
 		defer ticker.Stop()
 		for {
+			// Until fn returns, and not until pass is done. fn may run on after a shutdown has
+			// cancelled pass (a renewal in flight is finished on a context of its own), and its
+			// locks must live as long as it does: a session nobody pings is ended by the server
+			// after three checks (idle_session_timeout), and a connection lock freed under a
+			// renewal in flight lets a deletion through (the round 2 review of #95, probe P2).
 			select {
 			case <-stop:
 				return
-			case <-pass.Done():
-				return
 			case <-ticker.C:
 				// Bounded by check: a ping that does not come back is a session that may already
-				// have lost the lock, just as one that fails is.
-				pctx, pcancel := context.WithTimeout(pass, check)
+				// have lost the lock, just as one that fails is. Not derived from pass, which a
+				// shutdown cancels.
+				pctx, pcancel := context.WithTimeout(context.WithoutCancel(pass), check)
 				session.mu.Lock()
 				err := conn.Ping(pctx)
 				session.mu.Unlock()
 				pcancel()
-				if err != nil && pass.Err() == nil {
+				if err != nil {
 					cancel(ErrSweepLockLost)
 					return
 				}

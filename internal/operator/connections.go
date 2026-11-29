@@ -68,6 +68,8 @@ type connections struct {
 	reg   *provider.Registry
 	vault vault.Vault
 	subs  *hub.Subscriptions
+	// lockCheck is the interval of the connection lock a deletion holds (Options.LockCheck).
+	lockCheck time.Duration
 
 	// locks serializes the lifecycle of one connection within this process: a completion and a
 	// deletion of the same connection that interleaved could each act on a subscription list the
@@ -407,13 +409,9 @@ func (c *connections) remove(ctx context.Context, t tenancy.ID, key string) erro
 	// and no renewal of this connection starts until the deletion is done. Without it, a renewal
 	// that found the webhook just deregistered here would create a new one, record it, and have
 	// its row deleted under it, leaving a webhook posting with no row and no credential.
-	err = c.db.WithConnectionLock(ctx, t, e.Key(), func(ctx context.Context) error {
+	return c.db.WithConnectionLock(ctx, t, e.Key(), c.lockCheck, func(ctx context.Context) error {
 		return c.removeLocked(ctx, t, e)
 	})
-	if errors.Is(err, store.ErrSweepLockLost) {
-		return fmt.Errorf("api: delete connection: the connection lock was lost part of the way: run the deletion again: %w", err)
-	}
-	return err
 }
 
 // removeLocked is remove, holding the connection's lock.

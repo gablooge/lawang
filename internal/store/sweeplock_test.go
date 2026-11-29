@@ -50,7 +50,8 @@ func sweepLocksHeld(ctx context.Context, t *testing.T, adminURL string, lock sto
 	var n int
 	err = conn.QueryRow(ctx, `SELECT count(*) FROM pg_locks
 	                           WHERE locktype = 'advisory' AND objsubid = 2 AND granted
-	                             AND classid = x'4c575357'::int::oid AND objid = $1::int::oid`, int32(lock)).Scan(&n)
+	                             AND classid = x'4c575357'::int::oid AND objid = $1::int::oid
+	                             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`, int32(lock)).Scan(&n)
 	if err != nil {
 		t.Fatalf("read pg_locks: %v", err)
 	}
@@ -209,7 +210,8 @@ func TestACrashedHolderReleasesTheSweepLock(t *testing.T) {
 	var killed int
 	err = admin.QueryRow(ctx, `SELECT count(pg_terminate_backend(pid)) FROM pg_locks
 	                            WHERE locktype = 'advisory' AND objsubid = 2 AND granted
-	                              AND classid = x'4c575357'::int::oid AND objid = $1::int::oid`, int32(store.SweepRenewal)).Scan(&killed)
+	                              AND classid = x'4c575357'::int::oid AND objid = $1::int::oid
+	                             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`, int32(store.SweepRenewal)).Scan(&killed)
 	if err != nil || killed != 1 {
 		t.Fatalf("terminating the holder's session: %d, %v", killed, err)
 	}

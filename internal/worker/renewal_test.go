@@ -341,10 +341,8 @@ func TestAnExpiringSubscriptionRenewsBeforeItLapses(t *testing.T) {
 	}
 }
 
-// Nothing is renewed before it is due, and a registration that does not lapse and has no recheck
-// (a Slack workspace's row) is never handed to the sweep at all.
 // A row that was renewed, or registered again, after Due found it is not renewed a second time:
-// the sweep reads the row again under the connection's lock and leaves one that is no longer due.
+// the sweep reads the row under the connection's lock and leaves one that is no longer due.
 // That is the overlap a lost sweep lock allows (store.WithSweepLock), and an operator's
 // re-registration allows at any time. Here the first renewal of the pass moves the second row on,
 // the way a second sweeper or a completion would.
@@ -375,6 +373,8 @@ func TestARowRenewedSinceItWasFoundDueIsNotRenewedAgain(t *testing.T) {
 	}
 }
 
+// Nothing is renewed before it is due, and a registration that does not lapse and has no recheck
+// (a Slack workspace's row) is never handed to the sweep at all.
 func TestNothingIsRenewedBeforeItIsDue(t *testing.T) {
 	t.Parallel()
 	c := newClock()

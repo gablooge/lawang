@@ -361,8 +361,9 @@ type Registrar interface {
 	// Secret. That is the recovery, and it is the registrar's because only the provider's own API
 	// can do it. The sweep writes the new registration over the row only while the row still
 	// records the old one, and deregisters it again otherwise; and it holds the connection's lock
-	// while it renews, which a deletion waits for, so a renewal and a deletion of one connection
-	// never interleave (ADR 20, decision 4).
+	// while it renews, which a deletion waits for, so while that lock's session lives a renewal
+	// and a deletion of one connection do not interleave (ADR 20, decision 4, which says what a
+	// lost session leaves).
 	//
 	// A provider whose registrations neither lapse nor can be lost returns s, and its Register
 	// leaves RenewAt zero so the sweep never asks.

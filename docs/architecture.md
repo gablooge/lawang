@@ -1382,7 +1382,7 @@ The worker runs each concern as its own goroutine under one cancellable context:
   is open while the pass runs, and the lock never goes back into the pool on an idle connection. It
   costs one connection beyond `pool_max_conns` while a pass runs. The holder pings that connection
   every five seconds, gives each ping five seconds, and cancels the pass with
-  `store.ErrSweepLockLost` when it fails or does not answer, so it knows within ten seconds;
+  `store.ErrSweepLockLost` when it fails or does not answer, so it knows within ten seconds (fifteen if it hangs inside a connection lock's query);
   the server ends a lock session it has not heard from for fifteen (`idle_session_timeout`), so a
   partitioned holder's lock is free again within that rather than after the TCP keepalive's two
   hours. A pass stops between two units of work and never in the middle of one, so a lost lock
@@ -1391,9 +1391,14 @@ The worker runs each concern as its own goroutine under one cancellable context:
   clock (`worker.RenewalOptions.Now`), across tenants as `lawang_worker`, which may read four
   columns of `subscriptions` and never the secret. Each is then read, renewed and written under its
   own tenant, holding its connection's lock (a two-key advisory lock keyed by tenant and provider,
-  taken on the sweep's own session): `DELETE /v1/connections/{provider}` waits for that lock, so a
-  renewal and a deletion of one connection never interleave, and a connection being deleted is
-  skipped and left due. `Renew` reads that tenant's credential and no other, and the write matches
+  taken on the sweep's own session): `DELETE /v1/connections/{provider}` waits for that lock, so
+  while the lock's session lives a renewal and a deletion of one connection never interleave, and
+  a connection being deleted is skipped and left due. The session is pinged until the pass
+  returns, a shutdown included, so the lock lasts as long as the renewal in flight. If the session
+  is lost in the middle of a renewal, a deletion can overlap that renewal and leave one webhook no
+  row records (it leaks a webhook and no data; the fence that would close it is recorded on #75).
+  A waiting deletion holds a connection beyond `pool_max_conns`, and one that waits longer than
+  its request (a slow renewal) or loses its own lock is a 503 that is safe to repeat. `Renew` reads that tenant's credential and no other, and the write matches
   only while the row still records the registration renewed, so a renewal racing a
   re-registration is left unwritten and what it created is deregistered again, as the row's tenant.
   A renewal that fails is retried after a minute, doubling to an hour; nothing is removed for
@@ -1472,7 +1477,9 @@ Each of these came from a real defect or a near miss in the Python predecessor.
 | Accept path out of time (a saturated pool, a slow database) | retryable | 503 with a `Retry-After`, nothing stored |
 | A renewal fails (the provider is down, a token it refuses, a registrar that panics or returns a renewal for another tenant) | retryable | counted on the row (`renewal_failures`) and retried after a minute, doubling to an hour; logged, with `lapsed=true` once the registration has expired; never removed for failing |
 | The provider has deleted a registration (ClickUp answers 404 to the renewal's update) | recoverable | `Renew` registers it again for the row's resource, and the sweep writes the new id and secret over the row, which keeps its own id |
-| A renewal and a deletion of one connection at once | serialized | the connection's lock: the deletion waits for a renewal in flight and deregisters what it wrote; a renewal does not start during a deletion, and is left due |
+| A renewal and a deletion of one connection at once | serialized while the lock session lives | the connection's lock: the deletion waits for a renewal in flight and deregisters what it wrote; a renewal does not start during a deletion, and is left due |
+| The sweep's lock session is lost in the middle of a renewal, and a deletion of that connection runs then | not prevented | one webhook may be left that no row records and Lawang cannot remove; its deliveries are parked as unowned (a leaked webhook, no data). Check the provider's webhook list after the sweep reports a lost lock. The fence is recorded on #75 |
+| A deletion's own lock session is lost, or the deletion waits on a renewal longer than the request | retryable | 503, "run the request again"; repeating it is safe |
 | A renewal races a re-registration of its row | superseded | the row is left as it now is; whatever the renewal created is deregistered again, as the row's tenant and provider |
 | A second tenant connects a Slack workspace another tenant holds | refused | 409 at `/v1` (`hub.ErrWorkspaceHeld`), nothing written, the refused credential not kept |
 

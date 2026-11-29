@@ -179,6 +179,8 @@ type env struct {
 	pr      *provider.Registry
 	handler http.Handler
 	logs    *bytes.Buffer
+	// lockCheck is the API's Options.LockCheck, for the tests that lose a deletion's lock.
+	lockCheck time.Duration
 }
 
 // setup gives a test its own migrated database, as the application role, a local vault, the
@@ -222,7 +224,8 @@ func openEnv(t *testing.T) *env {
 // handlerWith is the handler serve builds around an API whose vault is v.
 func (e *env) handlerWith(v vault.Vault) http.Handler {
 	e.t.Helper()
-	api, err := operator.New(operator.Options{DB: e.db, Registry: e.pr, Vault: v, Logger: slog.New(slog.NewTextHandler(e.logs, nil))})
+	api, err := operator.New(operator.Options{DB: e.db, Registry: e.pr, Vault: v, Logger: slog.New(slog.NewTextHandler(e.logs, nil)),
+		LockCheck: e.lockCheck})
 	if err != nil {
 		e.t.Fatal(err)
 	}

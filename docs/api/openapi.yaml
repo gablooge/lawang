@@ -251,7 +251,12 @@ paths:
         that works, then delete), 502 when the provider did not answer as it should.
 
         A deletion waits for a renewal of the connection's subscriptions that is in flight (the
-        worker's renewal sweep), and deregisters what that renewal wrote.
+        worker's renewal sweep), and deregisters what that renewal wrote. That holds while the
+        renewal's lock session lives; if the worker loses it in the middle of a renewal, a deletion
+        can overlap it and one webhook can be left at the provider that no row records, so check
+        the provider's webhook list after the worker reports a lost sweep lock. 503 here also means
+        the deletion waited longer than the request for a slow renewal, or lost its own lock part
+        of the way through ("run the request again"); either is safe to repeat.
 
         **Slack: uninstall the app from the workspace as well.** Lawang registers nothing per
         workspace at Slack, so nothing is deregistered there: the deployment's Slack app keeps

@@ -158,3 +158,36 @@ func TestAPartitionedHolderIsToldAndItsLockReleased(t *testing.T) {
 		t.Errorf("the partitioned holder returned %v, want ErrSweepLockLost", err)
 	}
 }
+
+// A connection lock asked for on a session that has gone quiet gives up within one check, even
+// on a caller's context that would wait a minute (a renewal's), because the query holds the
+// session's mutex and the pings wait behind it: unbounded, it would push the holder's detection
+// out to the caller's deadline.
+func TestATryConnectionLockOnAQuietSessionGivesUpWithinACheck(t *testing.T) {
+	ctx := testCtx(t)
+	_, tdb := replicas(t, 1)
+	u, err := url.Parse(tdb.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := newStallingProxy(t, u.Host)
+	u.Host = proxy.ln.Addr().String()
+	viaProxy, err := store.Open(ctx, u.String())
+	if err != nil {
+		t.Fatalf("Open through the proxy: %v", err)
+	}
+	t.Cleanup(func() { closeWithin(t, viaProxy, 20*time.Second) })
+
+	const check = 200 * time.Millisecond
+	_, _ = viaProxy.WithSweepLock(ctx, store.SweepRenewal, check, func(_ context.Context, s *store.Session) error {
+		proxy.stalled.Store(true)
+		long, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		start := time.Now()
+		_, ok, err := s.TryConnectionLock(long, tenantA, "clickup")
+		if took := time.Since(start); err == nil || ok || took > 2*check {
+			t.Errorf("TryConnectionLock on a quiet session = %v, %v after %s, want an error within one check (%s)", ok, err, took, check)
+		}
+		return nil
+	})
+}

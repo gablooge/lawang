@@ -66,6 +66,9 @@ type Options struct {
 	// InsecureSinks is LAWANG_INSECURE_SINKS: whether PUT /v1/sink may store a plain http
 	// endpoint.
 	InsecureSinks bool
+	// LockCheck is how often the connection lock a deletion holds is checked (store.
+	// WithConnectionLock); zero means store.DefaultSweepLockCheck. A test shortens it.
+	LockCheck time.Duration
 }
 
 // API is the /v1 operator API. It is safe for concurrent use.
@@ -85,8 +88,8 @@ func New(opts Options) (*API, error) {
 	if opts.DB == nil || opts.Registry == nil || opts.Vault == nil {
 		return nil, errors.New("api: New needs a database, a provider registry and a vault")
 	}
-	if opts.Timeout < 0 {
-		return nil, errors.New("api: Timeout cannot be negative")
+	if opts.Timeout < 0 || opts.LockCheck < 0 {
+		return nil, errors.New("api: Timeout and LockCheck cannot be negative")
 	}
 	a := &API{
 		db:      opts.DB,
@@ -98,6 +101,7 @@ func New(opts Options) (*API, error) {
 		insecureSinks: opts.InsecureSinks,
 		conns: &connections{
 			db: opts.DB, reg: opts.Registry, vault: opts.Vault, subs: hub.NewSubscriptions(opts.DB),
+			lockCheck: opts.LockCheck,
 		},
 	}
 	if a.log == nil {
@@ -175,6 +179,11 @@ func (a *API) fail(w http.ResponseWriter, err error) {
 		msg    = "internal error"
 	)
 	switch {
+	case errors.Is(err, store.ErrConnectionLockLost):
+		// First, because what cut the work off is the lost lock, whatever error the cut-off step
+		// returned. Repeating the request is safe: a row whose delete did not happen still records
+		// its webhook, and the next deletion deregisters it.
+		status, msg = http.StatusServiceUnavailable, "the connection's lock was lost part of the way through: run the request again"
 	case errors.Is(err, ErrUnauthenticated):
 		w.Header().Set("WWW-Authenticate", `Bearer realm="lawang"`)
 		status, msg = http.StatusUnauthorized, err.Error()

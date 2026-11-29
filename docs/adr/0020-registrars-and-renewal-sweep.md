@@ -97,7 +97,7 @@ bits of the sweep's two keys and shows both run.
 **A lock can be lost while its pass runs** (the connection dies, or goes quiet, and another
 replica takes the lock). The holder pings its lock connection every check (five seconds), gives
 each ping one check to answer, and cancels its pass with `store.ErrSweepLockLost` when a ping fails
-or does not answer, so it finds out within two checks (ten seconds). The pass stops between two
+or does not answer, so it finds out within two checks (ten seconds), or three when the session hangs inside a connection lock's query, which is bounded by one check too. The pass stops between two
 subscriptions and never in the middle of one. That narrows the overlap to one subscription's work
 and does not close it, so every step of a renewal is safe to do twice (decision 4).
 `TestAPartitionedHolderIsToldAndItsLockReleased` holds both bounds with a proxy that stops
@@ -113,7 +113,7 @@ credential of the tenant on the row it was handed, and nothing in the sweep read
 itself.** `TestEachSubscriptionIsRenewedWithItsOwnTenantsCredential` holds that with two tenants
 and a fake ClickUp that updates a webhook only for the token that created it.
 
-**A renewal and a deletion of one connection never interleave.** The operator API deletes a
+**While the lock's session lives, a renewal and a deletion of one connection never interleave.** The operator API deletes a
 connection by deregistering each webhook at the provider and then deleting its row, so a renewal
 that ran between the two (as the first version of this item allowed) found the webhook gone,
 created a new one, and recorded it on a row the deletion then deleted, leaving a webhook posting
@@ -124,10 +124,25 @@ the tenant and the provider (class "LWCN", `store.ConnectionKey`): the deletion 
 sweep tries it on its own lock's session before it reads the row and skips the subscription,
 leaving it due, when a deletion holds it (`store.Session.TryConnectionLock`). A renewal in flight
 is therefore written before the deletion reads what to deregister, and the deletion deregisters
-what the renewal wrote; a renewal never starts while a deletion runs. Both orders are tests in
+what the renewal wrote; a renewal does not start while a deletion runs. Both orders are tests in
 `internal/operator` (`TestARenewalDuringADeletionWaitsAndNothingIsLeftAtClickUp`,
 `TestADeletionDuringARenewalWaitsAndRemovesWhatTheRenewalMade`), through the API and the sweep
-over one database and the strict fake ClickUp.
+over one database and the strict fake ClickUp, on one clock.
+
+**The lock lives as long as the renewal it covers, a shutdown included.** A renewal in flight is
+finished on a context of its own when the worker is told to stop, so the lock session's pings go
+on until the pass returns, not until it is cancelled; otherwise the server would end the idle
+session after three checks and free the connection lock under the renewal (the round 2 review of
+#95, probe P2). `TestAShutdownInTheMiddleOfARenewalKeepsTheConnectionLocked` holds it.
+
+**The guarantee has the same edge as decision 3's.** If that session is lost in the middle of a renewal (its backend terminated, or a partition longer than three lock checks), the lock is free while the renewal runs on, and a deletion can then overlap that one renewal and leave one webhook that no row records and Lawang can no longer remove: it leaks a webhook and no data, because its deliveries are parked as unowned, but an operator who sees the sweep report a lost lock should check the provider's webhook list. Closing that needs a fence the deletion checks in the database, which is recorded on #75.
+
+A deletion whose own lock session is lost part of the way through is cut off and answered 503,
+"run the request again" (`store.ErrConnectionLockLost`); running it again is safe, because a row
+whose delete did not happen still records its webhook. A deletion that waits for a slow renewal
+(a renewal may take a minute, a request is given 25 seconds) is the same 503 and is repeated the
+same way, and each deletion waiting for the lock holds one database connection beyond
+`pool_max_conns` (one per tenant and provider per replica, because of the in-process lock).
 
 The write (`hub.Subscriptions.Renewed`) also matches only while the row still records the
 registration that was renewed (its `external_id`), which covers what the lock does not: a

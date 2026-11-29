@@ -65,8 +65,10 @@ type RenewalOptions struct {
 //     row registered again by the operator API meanwhile is left alone, and the new registration
 //     is deregistered, as this subscription's tenant and provider whatever the registrar
 //     labelled it, so a renewal never overwrites a newer registration and never leaves a webhook
-//     posting deliveries no row records. A deletion cannot happen meanwhile: the renewal holds
-//     the connection's lock, which the operator API's deletion waits for (ADR 20, decision 4).
+//     posting deliveries no row records. A deletion does not run meanwhile while the renewal's
+//     lock session lives: the renewal holds the connection's lock, which the operator API's
+//     deletion waits for. If that session is lost in the middle of a renewal, a deletion can
+//     overlap it and leave one webhook no row records (ADR 20, decision 4; the fence is #75's).
 //   - An error. The attempt is counted and the next one put off, doubling from Retry to MaxRetry.
 //     Nothing is removed for failing: a registration that lapses is retried, and retrying it is
 //     what recovers it once the provider answers again.
