@@ -2,6 +2,7 @@ package pipeline_test
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -38,6 +39,20 @@ var (
 		"0812-3456-7890",    // national, hyphens
 		"(555) 010-1234",    // national, parentheses and a space
 		"555.010.1234",      // national, dots
+
+		// Issue #89: international numbers the first pattern split too early, so that its only
+		// match ended on a digit and the boundary rule refused it.
+		"+1555010123456",    // thirteen bare digits
+		"+4930123456789",    // thirteen bare digits, another country code
+		"+49 30 123456789",  // a group of nine digits
+		"+43 1 234567890",   // Vienna: a one digit area code, then nine digits
+		"+33 1 23 45 67 89", // Paris, as France writes it: a one digit group, then pairs
+
+		// And the bare lengths that were already caught, which must stay caught.
+		"+12345678",        // eight digits, the least E.164 allows here
+		"+123456789012",    // twelve
+		"+12345678901234",  // fourteen
+		"+123456789012345", // fifteen, the most E.164 allows
 	}
 	keptPhones = []string{
 		// Refused by the pattern, which needs a separator between groups and three digits in the
@@ -55,6 +70,25 @@ var (
 		"+4420794",            // seven digits behind a country code
 		"+4420794609581234",   // sixteen, one over what E.164 allows
 		"1234 5678 9012 3456", // sixteen again, written as a person writes a number
+		"+49 30 123",          // seven digits behind a country code, grouped
+		"+49 30 123456789012", // sixteen, grouped, with a group longer than any the old pattern took
+
+		// A plus in ordinary text. Since issue #89 the international pattern takes the whole run
+		// of digits and separators after a plus, so each of these is what that run must not
+		// swallow. A plus with no digit after it is not a number.
+		"a+b", // arithmetic
+		"C++", // a language
+		// After the group behind the country code, a group is two digits or more, so a list of
+		// single digits ends at its second and has too few digits to be a number.
+		"+1 2 3 4 5 6 7 8",
+		"+1.2.3",  // a version with a plus: the run ends at ".3" and holds two digits
+		"+1.2.30", // the same with a two digit last group: three digits
+		// A separator is at most two characters, so a longer run of them ends the number, and
+		// the five digits before it are not one.
+		"+62 812 ---- 3456 7890",
+		// No country code begins with zero, so a plus and a zero is not one, however many digits
+		// follow.
+		"+08123456789012",
 
 		// IPv4 addresses, every one of which the pattern matches and validPhone refuses for having
 		// four groups. These are the class the round 1 review found being replaced by a phone
@@ -317,6 +351,121 @@ func TestAValueTooLongToMapIsNotMasked(t *testing.T) {
 	if got := pipeline.Find(long).Secrets(); len(got) != 0 {
 		t.Errorf("a %d byte address was taken as a secret: %v", len(long), got)
 	}
+}
+
+// TestAnInternationalNumberIsMaskedWhole is issue #89 in the contexts it was reported in, with the
+// exact output: the whole number is one token, and nothing either side of it is touched.
+func TestAnInternationalNumberIsMaskedWhole(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ in, want, why string }{
+		{"+1555010123456", "[phone:TOKEN0]", "thirteen bare digits, alone"},
+		{" +1555010123456 ", " [phone:TOKEN0] ", "between spaces"},
+		{"x +1555010123456 y", "x [phone:TOKEN0] y", "between words"},
+		{"call +1555010123456 now", "call [phone:TOKEN0] now", "in a sentence"},
+		{"+4930123456789", "[phone:TOKEN0]", "thirteen bare digits, another country code"},
+		{"+49 30 123456789", "[phone:TOKEN0]", "a group of nine digits"},
+		{"+43 1 234567890", "[phone:TOKEN0]", "a one digit area code"},
+		{"(+62 812 3456 7890)", "([phone:TOKEN0])", "in parentheses, which are not part of it"},
+
+		// What follows the number and is not part of it stays.
+		{"+15550101234 5 apples", "[phone:TOKEN0] 5 apples",
+			"a single digit is a group only right after a country code that is set apart"},
+		{"+62 812-3456-7890.", "[phone:TOKEN0].", "a full stop"},
+
+		// A run the international pattern refuses whole does not hide a national number inside it:
+		// the national pattern reads the text on its own. Here the plus is glued to a word, which
+		// the boundary rule refuses, and the national number after it is masked on its own terms.
+		{"x+1 555-010-1234", "x+1 [phone:TOKEN0]", "a refused international run, with a national number in it"},
+
+		// The boundary rule, unchanged by #89: a number glued to a word is part of that word. This
+		// is the shape Slack's unwrapping can produce from a labelled tel link
+		// ("call<tel:+15550101234|+15550101234>now"), and it is the unwrapper's to avoid (B20).
+		{"call+15550101234now", "call+15550101234now", "glued to words on both sides"},
+	} {
+		if got := mask(t, tc.in); got != tc.want {
+			t.Errorf("mask(%q) = %q, want %q: %s", tc.in, got, tc.want, tc.why)
+		}
+	}
+}
+
+// e164Spelling writes a number of the given digit count the way a person might: a plus, a
+// country code of one to three digits, then groups behind zero, one or two separator characters.
+// The group right after the country code may be a single digit (Vienna, Paris); every group after
+// it has two or more, which is the one shape rule the international pattern adds to E.164's
+// count.
+func e164Spelling(r *rand.Rand, digits int) string {
+	seps := []string{"", " ", "-", ".", "(", ")", " (", ") ", "  ", "--", ". ", "-("}
+	d := make([]byte, digits)
+	for i := range d {
+		d[i] = byte('0' + r.IntN(10))
+	}
+	d[0] = byte('1' + r.IntN(9)) // a country code never begins with zero
+	var b strings.Builder
+	b.WriteByte('+')
+	cc := min(1+r.IntN(3), digits)
+	b.Write(d[:cc])
+	rest := d[cc:]
+	for least := 1; len(rest) > 0; least = 2 {
+		n := min(least+r.IntN(6), len(rest))
+		if len(rest)-n == 1 {
+			n++ // a last group of one digit is not a group, so this one takes it
+		}
+		b.WriteString(seps[r.IntN(len(seps))])
+		b.Write(rest[:n])
+		rest = rest[n:]
+	}
+	return b.String()
+}
+
+// spellingContexts are the places a number is written in, each with nothing glued to it.
+var spellingContexts = []string{"%s", " %s ", "x %s y", "call %s now", "(%s)", "%s, then", "tel: %s."}
+
+// checkE164Spelling is the property itself: a spelling of 8 to 15 digits is one phone token and
+// the text around it is untouched, and any other count is not an international match at all.
+func checkE164Spelling(t *testing.T, r *rand.Rand) {
+	t.Helper()
+	digits := 1 + r.IntN(20)
+	number := e164Spelling(r, digits)
+	text := fmt.Sprintf(spellingContexts[r.IntN(len(spellingContexts))], number)
+	var phones []string
+	for _, sec := range pipeline.Find(text).Secrets() {
+		if sec.Kind == pipeline.KindPhone {
+			phones = append(phones, sec.Value)
+		}
+	}
+	if digits >= 8 && digits <= 15 {
+		if len(phones) != 1 || phones[0] != number {
+			t.Fatalf("%d digits in %q: found %q, want exactly %q", digits, text, phones, number)
+		}
+		return
+	}
+	for _, p := range phones {
+		if strings.HasPrefix(p, "+") {
+			t.Fatalf("%d digits in %q: %q was taken as an international number", digits, text, p)
+		}
+	}
+}
+
+// TestEveryE164SpellingIsMaskedWhole is ADR 12 section 5's rule for a number with a country code,
+// "nothing but E.164's bounds", as a property over spellings rather than a table of them. Issue
+// #89 got past a table that had the twelve and the fourteen digit rows and not thirteen; a
+// property does not choose which lengths and which group sizes to try.
+func TestEveryE164SpellingIsMaskedWhole(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewPCG(89, 5))
+	for range 20000 {
+		checkE164Spelling(t, r)
+	}
+}
+
+// FuzzE164Spelling is the same property, for the fuzzer to explore past the fixed seed.
+func FuzzE164Spelling(f *testing.F) {
+	for i := range uint64(8) {
+		f.Add(i, i*0x9e3779b97f4a7c15)
+	}
+	f.Fuzz(func(t *testing.T, a, b uint64) {
+		checkE164Spelling(t, rand.New(rand.NewPCG(a, b)))
+	})
 }
 
 // theSecretIn is the exact substring the masker must have removed from a fixture, and it fails the

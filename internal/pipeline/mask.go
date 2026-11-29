@@ -43,11 +43,13 @@ var ErrMaskedTooLong = errors.New("pipeline: masking made the field longer than 
 // and a candidate longer than this is not one of the three things the masker knows: RFC 5321 caps
 // a deliverable path at 256 bytes, and a telephone number and an IBAN are shorter again.
 //
-// The patterns do not enforce it. phoneRe and ibanRe are bounded by their own construction, but
-// emailRe is not: its local part and its domain repetition both repeat without a limit, and a
-// match of 613 bytes comes out of 600 "a" followed by "@example.test". So appendMatches drops an
-// over-long candidate rather than letting the CHECK refuse the insert later, and that guard is
-// live, not dead.
+// The patterns do not enforce it. ibanRe is bounded by its own construction, but emailRe is not:
+// its local part and its domain repetition both repeat without a limit, and a match of 613 bytes
+// comes out of 600 "a" followed by "@example.test". So appendMatches drops an over-long candidate
+// rather than letting the CHECK refuse the insert later, and that guard is live, not dead.
+// internationalPhoneRe is unbounded too, on purpose (it takes the whole run, see there), but
+// validPhone refuses any match of it that long, since a match holds a digit for every three
+// bytes at worst and so far more than fifteen of them.
 const maxSecretBytes = 512
 
 // An email address, conservatively. The local part is the characters that are common in real
@@ -60,22 +62,51 @@ const maxSecretBytes = 512
 // the address.
 var emailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,24}`)
 
-// A telephone number, in the two spellings worth recognizing:
+// A telephone number, in the two spellings worth recognizing, internationalPhoneRe and
+// nationalPhoneRe:
 //
-//   - international: a plus, a country code, then two to five groups of two to four digits,
-//     with at most two separator characters between groups ("+62 812-3456-7890",
-//     "+1 (555) 010-1234", "+442079460958");
+//   - international: a plus and a digit that is not zero, then the WHOLE run of digits and
+//     separators that follows, with one or two separator characters between groups
+//     ("+62 812-3456-7890", "+1 (555) 010-1234", "+442079460958", "+49 30 123456789");
 //   - grouped national: three or four digits, optionally in parentheses, then two or three more
 //     such groups, each behind one separator ("0812-3456-7890", "(555) 010-1234",
 //     "555.010.1234").
 //
-// The pattern is the shape only, and it is deliberately loose: a bare run of digits is never a
-// phone number here, whatever its length (an id, an epoch and an amount are bare runs of digits
-// too), but everything else is left to validPhone, which is where the rules that keep an address,
-// a version and a date out actually live. Read that function before trusting this one.
-var phoneRe = regexp.MustCompile(
-	`\+[1-9][0-9]{0,3}(?:[ .()\-]{0,2}[0-9]{2,4}){2,5}` +
-		`|\(?[0-9]{3,4}\)?[ .\-][0-9]{3,4}[ .\-][0-9]{3,4}(?:[ .\-][0-9]{2,4})?`)
+// The patterns are the shape only, and they are deliberately loose: a bare run of digits with no
+// plus in front is never a phone number here, whatever its length (an id, an epoch and an amount
+// are bare runs of digits too), but everything else is left to validPhone, which is where the
+// rules that keep an address, a version and a date out actually live. Read that function before
+// trusting these.
+//
+// The international pattern takes the whole run because Go's regexp returns the first match it
+// finds and never a second one. The arm it replaces split the run into a country code of up to
+// four digits and two to five groups of two to four, so for "+1555010123456" its first match ended
+// after twelve digits, boundedBy refused it for the digit that followed, and no other split was
+// tried: 13 bare digits, and any group of five or more, reached the sink. Each alternative of this
+// pattern has exactly one way to match any text, because every repetition in it stops only at a
+// character it cannot continue with (a digit run at a separator, a separator at a digit), so its
+// first match is its longest, and validPhone and boundedBy judge the whole of it: E.164's 8 to 15
+// digits, and nothing glued on either side.
+//
+// The groups after the first are two digits or more, which keeps a list of single digits
+// ("+1 2 3 4 5 6 7 8") out. The one exception is the group right after a country code of one to
+// three digits (every E.164 country code is), which may be a single digit, since that is how
+// Vienna and Paris are written ("+43 1 234567890", "+33 1 23 45 67 89"). The two alternatives
+// agree wherever both match, and the first, when it matches at all, matches at least as far, which
+// is why it comes first. A separator run is at most two characters (") " is the longest a number
+// needs), so a longer run of them ends the number.
+//
+// The two are separate patterns, scanned one after the other, and not two arms of one. A scan
+// does not look inside a match it has already made, and a run this pattern takes whole can be
+// refused whole ("x+1 555-010-1234" is glued to a word). As one pattern, that refusal would also
+// hide the national number inside the run from the national arm. As two, the national pattern
+// reads the same text on its own terms, and the overlap rule in findSecrets keeps the
+// international match wherever both are taken. A national match never begins with a plus, so the
+// two never begin at the same byte.
+var (
+	internationalPhoneRe = regexp.MustCompile(`\+(?:[1-9][0-9]{0,2}[ .()\-]{1,2}[0-9]+|[1-9][0-9]*)(?:[ .()\-]{1,2}[0-9]{2,})*`)
+	nationalPhoneRe      = regexp.MustCompile(`\(?[0-9]{3,4}\)?[ .\-][0-9]{3,4}[ .\-][0-9]{3,4}(?:[ .\-][0-9]{2,4})?`)
+)
 
 // An IBAN, in the two spellings a person writes: all together, or in groups of four separated by
 // single spaces. Uppercase only, which is how an IBAN is written.
@@ -107,9 +138,10 @@ type textScan struct {
 // patterns happen to be tried in.
 //
 // Two matches that begin at the same byte would be decided by the order they were appended in
-// (email, then IBAN, then phone), which is why the sort is stable. No input is known that produces
-// one: an address and an account number begin with different characters, and where one pattern's
-// match would begin where another's does, the boundary rule has already refused it.
+// (email, then IBAN, then the two phone patterns), which is why the sort is stable. No input is
+// known that produces one: an address and an account number begin with different characters, and
+// where one pattern's match would begin where another's does, the boundary rule has already
+// refused it.
 func findSecrets(text string) textScan {
 	var found []span
 	// An address is not boundary checked, because the contexts it hides in end in exactly the
@@ -118,7 +150,8 @@ func findSecrets(text string) textScan {
 	// the local part is greedy leftwards.
 	found = appendMatches(found, text, emailRe, kindEmail, nil, false)
 	found = appendMatches(found, text, ibanRe, kindIBAN, validIBAN, true)
-	found = appendMatches(found, text, phoneRe, kindPhone, validPhone, true)
+	found = appendMatches(found, text, internationalPhoneRe, kindPhone, validPhone, true)
+	found = appendMatches(found, text, nationalPhoneRe, kindPhone, validPhone, true)
 	sort.SliceStable(found, func(i, j int) bool { return found[i].start < found[j].start })
 	kept := make([]span, 0, len(found))
 	end := 0
@@ -186,10 +219,10 @@ func isAlnum(c byte) bool {
 	return isDigit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-// validPhone reports whether a match of phoneRe is a telephone number. It is not the whole of the
-// phone rule, and neither is the pattern: the pattern settles the shape, down to which separators
-// count, and validPhone reads the leading plus and the digit groups. "555a010a1234" satisfies
-// validPhone and is still never masked, because the pattern does not match it.
+// validPhone reports whether a match of either phone pattern is a telephone number. It is not the
+// whole of the phone rule, and neither are the patterns: the patterns settle the shape, down to
+// which separators count, and validPhone reads the leading plus and the digit groups.
+// "555a010a1234" satisfies validPhone and is still never masked, because no pattern matches it.
 //
 // A leading plus is a country code, and a country code is what makes a run of grouped digits a
 // telephone number rather than something else that is written the same way. So the international
