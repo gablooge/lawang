@@ -53,7 +53,12 @@ clean, permission-stamped record delivered exactly once to your memory, search, 
 > connection to a provider is created, completed with a credential (sealed into the vault, and
 > ClickUp's webhooks registered, updated in place on a second completion) and deleted (every
 > webhook deregistered at the provider first). `lawang connect clickup` does the first two from
-> the environment, never from an argument. The design
+> the environment, never from an argument. **A compose stack runs it locally with nothing but
+> Docker**: `make compose-up` generates the passwords and the vault key, builds the static image,
+> and starts Postgres (bootstrapped as the non-superuser role), the migrations, `serve` (with `/v1`
+> mounted and ClickUp registered) and a fake ClickUp API. Pointing `serve` at that fake, the
+> worker, and the M1 acceptance test against the stack are still to come: the drain needs a sink
+> per tenant, which nothing configures yet. The design
 > is written down in [docs/architecture.md](docs/architecture.md), the build order in
 > [docs/roadmap.md](docs/roadmap.md),
 > and day-to-day progress in [docs/backlog.md](docs/backlog.md). The first release, v0.1.0, is the
