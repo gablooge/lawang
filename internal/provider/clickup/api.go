@@ -218,6 +218,12 @@ func (a *api) do(ctx context.Context, p pacing, token, method, path string, quer
 		return ErrNotFound
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("%w: %w (status %d)", ErrAPI, errUnauthorized, resp.StatusCode)
+	case http.StatusTooManyRequests:
+		// ClickUp's own limit, per token. It is still ErrAPI, so the registrar reads it as the
+		// failed call it is, and it also carries provider.ErrRateLimited, the one way the
+		// pipeline tells a rate limit apart (ADR 18 decision 9). ClickUp is not a Degrader, so
+		// the delivery walks the retry ladder either way; what changes is that it says why.
+		return fmt.Errorf("%w: status %d: %w", ErrAPI, resp.StatusCode, provider.ErrRateLimited)
 	default:
 		// The status and nothing else. A ClickUp error body echoes the request, and a 401 body
 		// is the least useful place to go looking for a secret that might be in it.

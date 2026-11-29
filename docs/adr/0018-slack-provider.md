@@ -244,8 +244,10 @@ as a pipeline rule for every provider).** The limiter's refusal, a 429 and an `o
 `internal/pipeline` checks for it with `errors.Is` before it degrades: such a delivery walks the
 retry ladder. A degraded record would have the hydrated record's id and version without the
 author's name, and since the ledger skips an id it already holds, the name would be lost for that
-version for good. Every other hydration error still degrades. ClickUp's limiter refusal wraps the
-same sentinel; ClickUp is not a `Degrader`, so for it nothing changes.
+version for good. Every other hydration error still degrades. ClickUp's limiter refusal and
+ClickUp's own 429 wrap the same sentinel (the 429 is still `clickup.ErrAPI` too, which is what the
+registrar reads); ClickUp is not a `Degrader`, so for it nothing changes but the error, and
+`TestAClickUpRateLimitIsRetriedLikeAnyOtherFailure` holds a 429 and an outage to the same retry.
 
 ## Consequences
 
