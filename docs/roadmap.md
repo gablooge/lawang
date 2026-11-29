@@ -59,11 +59,13 @@ webhook for an unknown workspace is parked, never routed.
   `nango` (self-hosted, HTTP only); `azureapp` (client credentials for Microsoft Graph)
 - `lawang connect <provider>`, reading secrets from the environment, never from arguments
 - `/v1` operator API: providers, the connection lifecycle, capabilities, health
+- `docker compose up` for local development with the stub sink and the local vault, needing no
+  third-party accounts (moved here from M5 on 2026-11-29)
 
 **Done when:** a connection can be created, completed and deleted through `/v1`; deleting it
 deregisters the provider-side webhook; no table contains token material (checked by a test that
 scans the database after a full connect); the local vault refuses to start in production without a
-key.
+key; the compose stack runs the M1 acceptance test locally with nothing but Docker installed.
 
 ### M3 · Slack, the second provider (M)
 
@@ -101,11 +103,8 @@ provider outage produces none.
   by provider, sweep durations; `/readyz` next to `/healthz`
 - the isolation suite: two tenants on the same provider, forged tenant attempts, cross-tenant claim
   checks, and a grep test that no log line contains token material
-- `docker compose up` for local development with the stub sink and the local vault, needing no
-  third-party accounts
 
-**Done when:** the isolation suite is green in CI and the compose stack runs the M1 acceptance test
-locally with nothing but Docker installed.
+**Done when:** the isolation suite is green in CI.
 
 ### M6 · v0.1.0, public (S)
 
