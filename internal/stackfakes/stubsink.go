@@ -52,9 +52,10 @@ type sinkTenant struct {
 	batches  [][]string
 	rejected []rejection
 	// hold arms the next request to be held and then dropped; held is closed by the test's
-	// release, and dropped is closed once the held request's connection is gone.
-	hold          bool
-	held, dropped chan struct{}
+	// release, and dropped is closed once the held request's connection is gone. acceptFirst
+	// says whether the held request's records are stored before it is held.
+	hold, acceptFirst bool
+	held, dropped     chan struct{}
 }
 
 type rejection struct {
@@ -132,14 +133,19 @@ func (s *stubSink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	st := s.tenant(t)
 	st.calls++
 	st.batches = append(st.batches, ids)
-	hold := st.hold
+	hold, acceptFirst := st.hold, st.acceptFirst
 	held, dropped := st.held, st.dropped
-	st.hold = false
+	st.hold, st.acceptFirst = false, false
 	s.mu.Unlock()
 
 	if hold {
 		// Held, and then dropped unanswered: what the drain sees of a worker killed between its
-		// two commits is a request that never came back, so nothing of it may land.
+		// two commits is a request that never came back. Either nothing of it landed, or (with
+		// acceptFirst) all of it did and only the answer was lost, which is the crash after the
+		// receiver stored the batch and before the worker recorded it.
+		if acceptFirst {
+			s.accept(t, st, docs, ids)
+		}
 		select {
 		case <-held:
 		case <-r.Context().Done():
@@ -154,6 +160,17 @@ func (s *stubSink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 
+	refused := s.accept(t, st, docs, ids)
+	if len(refused) == 0 {
+		// An empty 2xx: every record was taken.
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	writeJSON(w, map[string][]rejection{"rejected": refused})
+}
+
+// accept hands each document to the stub and records, and returns, the ones it refused.
+func (s *stubSink) accept(t tenancy.ID, st *sinkTenant, docs []json.RawMessage, ids []string) []rejection {
 	var refused []rejection
 	for i, d := range docs {
 		if err := s.stub.Accept(t, d); err != nil {
@@ -163,12 +180,7 @@ func (s *stubSink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	st.rejected = append(st.rejected, refused...)
 	s.mu.Unlock()
-	if len(refused) == 0 {
-		// An empty 2xx: every record was taken.
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	writeJSON(w, map[string][]rejection{"rejected": refused})
+	return refused
 }
 
 // parseRequest reads {"v":1,"records":[...]}, exactly those two members, and returns the record
@@ -243,7 +255,8 @@ type sinkState struct {
 //
 //	POST /tenants                     {"tenant":..., "token":...}: the token that tenant's sink sends, 204
 //	GET  /tenants/{tenant}            the calls, the batches' record ids, the refusals, the documents
-//	POST /tenants/{tenant}/hold       holds the tenant's next request, 204
+//	POST /tenants/{tenant}/hold       holds the tenant's next request, 204; with ?after=accept its
+//	                                  records are stored first, and only the answer is lost
 //	POST /tenants/{tenant}/release    lets the held request go, unanswered; 204 once its connection is closed
 func (s *stubSink) control() http.Handler {
 	mux := http.NewServeMux()
@@ -295,10 +308,19 @@ func (s *stubSink) control() http.Handler {
 			http.Error(w, "not a tenant id", http.StatusBadRequest)
 			return
 		}
+		var acceptFirst bool
+		switch r.URL.RawQuery {
+		case "":
+		case "after=accept":
+			acceptFirst = true
+		default:
+			http.Error(w, "the only option is after=accept", http.StatusBadRequest)
+			return
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		st := s.tenant(t)
-		st.hold, st.held, st.dropped = true, make(chan struct{}), make(chan struct{})
+		st.hold, st.acceptFirst, st.held, st.dropped = true, acceptFirst, make(chan struct{}), make(chan struct{})
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /tenants/{tenant}/release", func(w http.ResponseWriter, r *http.Request) {

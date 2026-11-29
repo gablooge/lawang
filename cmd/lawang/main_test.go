@@ -246,6 +246,9 @@ func TestRunServeExitsZeroAfterACleanShutdown(t *testing.T) {
 			return "127.0.0.1:0"
 		case "LAWANG_LOG_FORMAT":
 			return "json"
+		case "LAWANG_INSECURE_SINKS":
+			// serve stores sink endpoints, so it says at start that plain http ones are allowed.
+			return "true"
 		}
 		return ""
 	}
@@ -309,6 +312,17 @@ func TestRunServeExitsZeroAfterACleanShutdown(t *testing.T) {
 	}
 	if out.String() != "" {
 		t.Errorf("serve wrote to stdout: %s", out.String())
+	}
+	warned := false
+	for line := range strings.SplitSeq(errOut.String(), "\n") {
+		var entry struct{ Level, Msg, Role string }
+		if json.Unmarshal([]byte(line), &entry) == nil && entry.Level == "WARN" && entry.Role == "serve" &&
+			strings.Contains(entry.Msg, "LAWANG_INSECURE_SINKS is true") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Errorf("serve ran with LAWANG_INSECURE_SINKS=true and logged no warning naming it: %s", errOut.String())
 	}
 }
 

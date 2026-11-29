@@ -139,6 +139,8 @@ if grep -q -- '--- SKIP' "$tmp/suite.log"; then
 	fail "the suite skipped instead of running against the stack"
 fi
 passed=$(grep -c -- '--- PASS: TestCompose' "$tmp/suite.log" || true)
-[ "$passed" -eq 5 ] || fail "$passed of the 5 clauses of M1 passed against the stack"
-pass "the M1 acceptance suite passed against the compose stack, all 5 clauses"
+# Five clauses, the third in two tests: the crash before the receiver stored anything and the
+# crash after it stored everything.
+[ "$passed" -eq 6 ] || fail "$passed of the 6 tests of M1's 5 clauses passed against the stack"
+pass "the M1 acceptance suite passed against the compose stack: 6 tests, all 5 clauses"
 echo "acceptance: all checks passed"

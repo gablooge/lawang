@@ -34,6 +34,27 @@ func TestTheInsecureSwitchIsLoggedAtStart(t *testing.T) {
 	}
 }
 
+// TestTheRegistryBothRolesBuildAnnouncesTheInsecureSinkSwitch. serve and the worker both build
+// their providers with newRegistry, and it is where LAWANG_INSECURE_SINKS is announced: one WARN
+// naming the variable when it is on, nothing about it when it is off.
+func TestTheRegistryBothRolesBuildAnnouncesTheInsecureSinkSwitch(t *testing.T) {
+	t.Parallel()
+	for _, on := range []bool{true, false} {
+		var buf bytes.Buffer
+		if _, err := newRegistry(config.Config{ClickUpAPIURL: config.DefaultClickUpAPIURL, InsecureSinks: on}, nil,
+			slog.New(slog.NewJSONHandler(&buf, nil))); err != nil {
+			t.Fatal(err)
+		}
+		n := strings.Count(buf.String(), "LAWANG_INSECURE_SINKS is true")
+		switch {
+		case on && (n != 1 || !strings.Contains(buf.String(), `"level":"WARN"`)):
+			t.Errorf("with the switch on the log is %q, want one WARN naming the variable", buf.String())
+		case !on && n != 0:
+			t.Errorf("with the switch off the log is %q, want nothing about it", buf.String())
+		}
+	}
+}
+
 // TestServesClickUpUsesTheConfiguredAPIAndPublicURL. The compose stack (B27) points serve at a
 // fake ClickUp through LAWANG_CLICKUP_API_URL; a provider built without it would send every
 // tenant's token to api.clickup.com instead. The webhook endpoint it registers is the public base

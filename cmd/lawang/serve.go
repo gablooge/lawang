@@ -58,7 +58,6 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	warnInsecureSinks(cfg, logger)
 	ops, err := operator.New(operator.Options{DB: db, Registry: reg, Vault: v, Logger: logger, InsecureSinks: cfg.InsecureSinks})
 	if err != nil {
 		return err

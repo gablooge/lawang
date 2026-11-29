@@ -46,7 +46,6 @@ func runWorker(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 	if err != nil {
 		return err
 	}
-	warnInsecureSinks(cfg, logger)
 	sinks, err := tenantsink.New(tenantsink.Options{Vault: v, Insecure: cfg.InsecureSinks})
 	if err != nil {
 		return err
@@ -66,7 +65,12 @@ func runWorker(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 // newRegistry is every provider this binary serves, built once for serve and once for the worker
 // from the one list, so that a delivery serve accepted under a provider key is one the worker can
 // hydrate and normalize.
+//
+// It is also where both roles announce the two insecure switches (newClickUp the provider one,
+// this the sink one), because it is the one function both of them run and the wiring test runs
+// too: serve stores sink endpoints and the worker delivers to them, so each says so at start.
 func newRegistry(cfg config.Config, v vault.Vault, logger *slog.Logger) (*provider.Registry, error) {
+	warnInsecureSinks(cfg, logger)
 	cu, err := newClickUp(cfg, v, logger)
 	if err != nil {
 		return nil, err

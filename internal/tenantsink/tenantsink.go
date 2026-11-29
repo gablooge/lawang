@@ -129,7 +129,17 @@ type Options struct {
 // the API reach the next delivery without a restart and without a cache lifetime to reason about.
 // What it does not do on every call is build a sink: worker.Sinks says why a sink is kept per
 // tenant (each owns a connection pool), so one is built only when the tenant has none yet or its
-// endpoint or token changed, and the one it replaces has its idle connections closed.
+// endpoint or token changed, and the one it replaces has its idle connections closed. A tenant
+// whose entry is gone or no longer a sink's has its sink dropped at once, connections closed, so
+// nothing of a removed receiver, its token included, outlives the read that found it removed.
+//
+// The read is outside the lock, so that one tenant's slow vault read never holds up another
+// tenant's delivery. That leaves one race, which is accepted: a goroutine that read the entry just
+// before an operator changed it can take the lock after one that read it just after, rebuild the
+// previous sink and close the new one's idle connections. The next read builds the new one again.
+// The cost is a rebuild and at most one delivery with the previous endpoint and token right after
+// a change, which a delivery already in flight at the moment of the change has anyway. So the map
+// is the latest sink built, not the latest configuration stored; the vault is that.
 type Sinks struct {
 	vault    vault.Vault
 	insecure bool
@@ -156,22 +166,15 @@ func New(opts Options) (*Sinks, error) {
 // did not answer is the vault's own error. Every one of them halts the row in the drain, and none
 // is a default.
 func (s *Sinks) Sink(ctx context.Context, t tenancy.ID) (sink.Sink, error) {
-	c, err := s.vault.Fetch(ctx, t, provider.SinkKey)
+	endpoint, token, err := s.entry(ctx, t)
 	switch {
-	case errors.Is(err, vault.ErrNotFound):
-		return nil, ErrNotConfigured
-	case err != nil:
+	case errors.Is(err, ErrNotConfigured), errors.Is(err, ErrInvalid):
+		// The operator removed the sink, or what is stored is no sink a worker may deliver to:
+		// the sink built from what was there before goes, with its token and its connections.
+		// A vault that did not answer is not that, and leaves it as it is.
+		s.drop(t)
 		return nil, err
-	}
-	endpoint, err := c.Field(FieldEndpoint)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
-	}
-	token, err := c.Field(FieldToken)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
-	}
-	if err := checkEndpoint(endpoint, s.insecure); err != nil {
+	case err != nil:
 		return nil, err
 	}
 
@@ -202,4 +205,35 @@ func (s *Sinks) Sink(ctx context.Context, t tenancy.ID) (sink.Sink, error) {
 	}
 	s.built[t] = &built{endpoint: endpoint, token: token, sink: snk}
 	return snk, nil
+}
+
+// entry is the tenant's stored endpoint and token, held to the endpoint rule.
+func (s *Sinks) entry(ctx context.Context, t tenancy.ID) (endpoint, token string, err error) {
+	c, err := s.vault.Fetch(ctx, t, provider.SinkKey)
+	switch {
+	case errors.Is(err, vault.ErrNotFound):
+		return "", "", ErrNotConfigured
+	case err != nil:
+		return "", "", err
+	}
+	if endpoint, err = c.Field(FieldEndpoint); err != nil {
+		return "", "", fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	if token, err = c.Field(FieldToken); err != nil {
+		return "", "", fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	if err := checkEndpoint(endpoint, s.insecure); err != nil {
+		return "", "", err
+	}
+	return endpoint, token, nil
+}
+
+// drop forgets t's sink and closes its idle connections.
+func (s *Sinks) drop(t tenancy.ID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old := s.built[t]; old != nil {
+		old.sink.CloseIdleConnections()
+		delete(s.built, t)
+	}
 }

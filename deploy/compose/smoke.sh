@@ -189,8 +189,14 @@ done
 	fail "the worker is not running"
 [ "$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$(dc ps --quiet worker)")" = unless-stopped ] ||
 	fail "the worker's restart policy is not unless-stopped"
-dc logs --no-color worker serve | grep -q "LAWANG_INSECURE_SINKS is true" ||
-	fail "the stack runs with LAWANG_INSECURE_SINKS and nothing warned about it"
+# Each of the two on its own: grepping both logs at once would let one service's line stand in for
+# the other's.
+for service in serve worker; do
+	for switch in LAWANG_INSECURE_SINKS LAWANG_INSECURE_PROVIDER_APIS; do
+		dc logs --no-color "$service" | grep -q "$switch is true" ||
+			fail "$service runs with $switch and did not warn about it"
+	done
+done
 pass "the worker is draining, restarts unless stopped, and the insecure switches are announced"
 
 # 8. The fake ClickUp API answers the fixtures to an account it holds, and refuses what the real

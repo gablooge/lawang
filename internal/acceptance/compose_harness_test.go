@@ -348,10 +348,19 @@ func (s *stack) docsAt(t tenancy.ID) []doc {
 	return out
 }
 
+// hold makes the stub sink hold the tenant's next request and then drop it unanswered, before it
+// stores anything of it.
 func (s *stack) hold(t tenancy.ID) {
 	s.t.Helper()
 	status, body := s.call(http.MethodPost, stackSinkControl+"/tenants/"+t.String()+"/hold", "", nil)
 	s.must("hold the next request", status, body, http.StatusNoContent)
+}
+
+// holdAfterAccept is hold, with the request's records stored first: only the answer is lost.
+func (s *stack) holdAfterAccept(t tenancy.ID) {
+	s.t.Helper()
+	status, body := s.call(http.MethodPost, stackSinkControl+"/tenants/"+t.String()+"/hold?after=accept", "", nil)
+	s.must("hold the next request after storing it", status, body, http.StatusNoContent)
 }
 
 func (s *stack) release(t tenancy.ID) {

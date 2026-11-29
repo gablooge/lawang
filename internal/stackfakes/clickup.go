@@ -24,6 +24,12 @@ import (
 // Authorization header carrying the token of an account it holds is a 401, whatever the path. A
 // task other than the fixtures', and any path under /api/v2/task the provider does not call, is a
 // 404, and the hydration endpoints take GET alone (405 otherwise).
+//
+// One place where it accepts what ClickUp would refuse: the fixtures' task is answered to every
+// account it holds, whatever workspaces that account can see, where ClickUp refuses a token that
+// cannot see the task's workspace. The M1 suite does not lean on it (each tenant's calls are counted
+// under its own account, so a hydration made with another tenant's token is caught there), and the
+// day B12's recordings land, a task per account is the way to close it.
 type fakeClickUp struct {
 	reg          *clickuptest.Server
 	taskPath     string

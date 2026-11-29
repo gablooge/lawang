@@ -10,6 +10,7 @@ import (
 	"github.com/gablooge/lawang/internal/ingress"
 	"github.com/gablooge/lawang/internal/operator"
 	"github.com/gablooge/lawang/internal/provider"
+	"github.com/gablooge/lawang/internal/tenancy"
 	"github.com/gablooge/lawang/internal/tenantsink"
 )
 
@@ -128,6 +129,33 @@ func TestASinkIsTheTenantsOwn(t *testing.T) {
 		t.Errorf("A's sink is gone: %v", err)
 	} else if tk, _ := c.Field(tenantsink.FieldToken); tk != "token-a" {
 		t.Error("A's sink token was replaced")
+	}
+
+	// B's own sink, stored successfully, is B's alone: A's endpoint and token are as they were.
+	e.want(e.do(b, http.MethodPut, "/v1/sink", operator.SinkRequest{Endpoint: "https://b.example.test/in", Token: "token-b"}),
+		http.StatusOK, "B puts its own")
+	for _, tc := range []struct {
+		tenant          tenancy.ID
+		endpoint, token string
+	}{
+		{tenantA, "https://a.example.test", "token-a"},
+		{tenantB, "https://b.example.test/in", "token-b"},
+	} {
+		c, err := e.v.Fetch(e.ctx, tc.tenant, provider.SinkKey)
+		if err != nil {
+			t.Fatalf("%s's sink: %v", tc.tenant, err)
+		}
+		ep, _ := c.Field(tenantsink.FieldEndpoint)
+		tk, _ := c.Field(tenantsink.FieldToken)
+		if ep != tc.endpoint || tk != tc.token {
+			t.Errorf("%s's sink is %q with another token than its own, want %q: B's PUT reached another tenant",
+				tc.tenant, ep, tc.endpoint)
+		}
+	}
+	r = e.do(a, http.MethodGet, "/v1/sink", nil)
+	r.decode(t, &got)
+	if got.Origin != "https://a.example.test" {
+		t.Errorf("after B's PUT, A's sink reads %+v", got)
 	}
 }
 

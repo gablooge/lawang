@@ -203,7 +203,7 @@ func httpSink(t *testing.T, endpoint, token string) *sink.HTTP {
 	return s
 }
 
-func rec(t *testing.T, tenant tenancy.ID, title string) record.Record {
+func rec(t *testing.T, title string) record.Record {
 	t.Helper()
 	scope, err := record.ScopeID("clickup", "list", "901")
 	if err != nil {
@@ -217,7 +217,7 @@ func rec(t *testing.T, tenant tenancy.ID, title string) record.Record {
 		Visibility: record.Visibility{Scope: scope, Audience: record.AudienceGroup},
 		Meta:       record.Meta{Delivery: "01JZXA8Q2K4M7N9P0R3S5T6V8W"},
 	}
-	sealed, err := r.Seal("clickup", tenant)
+	sealed, err := r.Seal("clickup", theTenant)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestTheStubSinkSpeaksTheWireProtocolAndIsStrict(t *testing.T) {
 	ctx := context.Background()
 	good := httpSink(t, srv.URL+recordsPath, "sink-token")
 
-	first := rec(t, theTenant, "first")
+	first := rec(t, "first")
 	res, err := good.Deliver(ctx, theTenant, []record.Record{first})
 	if err != nil || len(res.Rejected) != 0 {
 		t.Fatalf("Deliver: %+v, %v", res, err)
@@ -334,7 +334,7 @@ func TestAHeldRequestIsDroppedUnanswered(t *testing.T) {
 	snk := httpSink(t, srv.URL+recordsPath, "sink-token")
 	done := make(chan error, 1)
 	go func() {
-		_, err := snk.Deliver(context.Background(), theTenant, []record.Record{rec(t, theTenant, "held")})
+		_, err := snk.Deliver(context.Background(), theTenant, []record.Record{rec(t, "held")})
 		done <- err
 	}()
 	deadline := time.Now().Add(5 * time.Second)
@@ -360,7 +360,7 @@ func TestAHeldRequestIsDroppedUnanswered(t *testing.T) {
 		t.Errorf("after the drop the state is %+v, want the batch counted and nothing held", st)
 	}
 	// Only the next request was held.
-	if _, err := snk.Deliver(context.Background(), theTenant, []record.Record{rec(t, theTenant, "held")}); err != nil {
+	if _, err := snk.Deliver(context.Background(), theTenant, []record.Record{rec(t, "held")}); err != nil {
 		t.Errorf("the request after the held one: %v", err)
 	}
 }

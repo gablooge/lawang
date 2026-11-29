@@ -65,14 +65,23 @@ reaches the next delivery with no restart and no cache lifetime to reason about.
 only when the tenant has none or its endpoint or token changed, as `worker.Sinks` asks, and calls
 `CloseIdleConnections` on the sink it replaces (added to `sink.HTTP` for this). A tenant's sink
 hands out that tenant's token only: asked for another tenant's it refuses, so a sink given the wrong
-tenant's records sends nothing.
+tenant's records sends nothing. **A tenant whose entry is gone or no longer a sink's has its sink
+dropped at once**, its idle connections closed (added in the round 1 review of #85), so nothing of a
+receiver an operator removed, its token included, stays in the worker. A vault that did not
+answer is not a removal and leaves the sink in place.
+
+The read is outside the lock, so one tenant's slow read never holds up another's delivery. That
+leaves an accepted race: a goroutine that read the entry just before a change can take the lock
+after one that read it just after, rebuild the previous sink and close the new one's connections.
+The next read builds the new one again; the cost is a rebuild and at most one delivery with the
+previous endpoint and token, which a delivery in flight at the moment of the change has anyway.
 
 A tenant with no entry is `ErrNotConfigured` and an entry that is not a sink's is `ErrInvalid`;
 both halt the row, as architecture section 11 says of "no sink can be built for the tenant", and
 nothing is dead-lettered, so configuring a sink later delivers what waited.
 
 `lawang worker` builds the same provider registry as `serve` (one function, `newRegistry`, for
-both) and the same `local` vault under the same key, then `pipeline.New`, `tenantsink.New` and
+both, which is also where both announce `LAWANG_INSECURE_SINKS`) and the same `local` vault under the same key, then `pipeline.New`, `tenantsink.New` and
 `worker.NewDrain` with the default options, and runs until SIGINT or SIGTERM. The maintenance
 sweeps are later items. In the compose stack it has no profile and restarts unless stopped.
 
@@ -110,18 +119,24 @@ there. Keeping the control off 8080 is what keeps the double exactly as strict a
 stands for: no test path exists on the port the program talks to. **No port of either is
 published.**
 
-The stub sink can be told to hold a tenant's next request and then drop it unanswered. That is
-the M1 crash: the worker's request never comes back, the row stays prepared under a lease, the
-suite expires the lease, another drain goroutine re-delivers what was stored, and the dropped
+The stub sink can be told to hold a tenant's next request and then drop it unanswered, either
+before it stores anything or (`?after=accept`) after it has stored every record. Those are the two
+sides of the M1 crash: the worker's request never comes back, the row stays prepared under a lease,
+the suite expires the lease, another drain goroutine re-delivers what was stored, and the dropped
 attempt's own transition is refused for its stale lease ("the lease was lost before the failure
-was recorded").
+was recorded"). In the second case the re-delivery offers records the receiver already holds, and
+the suite asserts that the sink's idempotency makes it a no-op. A real process kill is not used:
+the suite's container has no Docker socket, and giving it one would hand a test container the
+host's Docker. The outbox cannot tell the two apart, because what it sees of either is a lease
+that runs out with the row prepared.
 
 ### 6. The M1 suite drives the stack from a container on its network
 
 `internal/acceptance/compose_*_test.go`, behind the `compose` build tag, is the five clauses of
 `m1_test.go` against the running stack. It runs in the stack's `acceptance` service (profile
-`acceptance`): `golang` with the working tree mounted read-only, because `.dockerignore` keeps
-tests out of the image, every write on a tmpfs, no capabilities, read-only root, uid 65532. It sets
+`acceptance`): `golang` with `go.mod`, `go.sum`, `internal/` and `migrations/` mounted read-only,
+because `.dockerignore` keeps tests out of the image (and not the whole tree, which holds the
+developer's `.env`), every write on a tmpfs, no capabilities, read-only root, uid 65532. It sets
 tenants up as an operator does (an operator credential with `operator.IssueCredential`, which is
 `lawang operator issue`; then `PUT /v1/sink` and the ClickUp connection through `/v1`), signs with
 the secret the fake issued, and reads the database as the superuser, as the in-process suite does.

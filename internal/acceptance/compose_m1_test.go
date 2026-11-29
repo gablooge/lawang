@@ -230,6 +230,68 @@ func TestComposeACrashBetweenPrepareAndDeliverReDrainsIntoAlreadyDelivered(t *te
 	}
 }
 
+// Clause 3, the other side of the crash. The receiver stored the batch and the answer never reached
+// the worker: the worker died after the sink took the records and before it recorded them. The
+// re-drain then offers the receiver records it already holds, and the sink's idempotency is what
+// turns that into a no-op (architecture 3.2, step 7): the same two documents, nothing refused,
+// nothing dead-lettered, the row delivered, and the batch offered again exactly as it was.
+func TestComposeACrashAfterTheSinkStoredTheBatchReDrainsIntoANoOp(t *testing.T) {
+	s := setupStack(t)
+	a := s.connect("c3b_a")
+	defer s.strict()
+	s.holdAfterAccept(a.id)
+	released := false
+	defer func() {
+		if !released {
+			s.release(a.id)
+		}
+	}()
+
+	if got := s.deliverSigned(s.bodyFor(a), a.secret); got != http.StatusAccepted {
+		t.Fatalf("the edge answered %d, want %d", got, http.StatusAccepted)
+	}
+	s.wait("the batch to be stored at the receiver with its answer lost", func() bool {
+		rows := s.outboxRows()
+		st := s.sink(a.id)
+		return len(rows) == 1 && rows[0].State == outbox.StatePrepared && rows[0].Leased && st.Calls == 1 && len(st.Documents) == 2
+	})
+	callsAtCrash := s.apiCalls(a)
+
+	s.leaseExpired(a)
+	s.wait("the row to be claimed again and leave the prepared state", func() bool {
+		rows := s.outboxRows()
+		return s.apiCalls(a) > callsAtCrash || (len(rows) == 1 && rows[0].State != outbox.StatePrepared)
+	})
+	if rows := s.outboxRows(); len(rows) != 1 || rows[0].State != outbox.StateDelivered {
+		t.Errorf("the row is %+v after the re-drain, want one delivered row: a repeat the receiver already holds was not taken", rows)
+	}
+	st := s.sink(a.id)
+	if len(st.Documents) != 2 {
+		t.Errorf("the sink holds %d documents, want the same 2: the repeat was stored as something new", len(st.Documents))
+	}
+	if len(st.Rejected) != 0 {
+		t.Errorf("the receiver refused the repeat: %s", st.Rejected)
+	}
+	if st.Calls != 2 || len(st.Batches) != 2 || !slices.Equal(st.Batches[0], st.Batches[1]) || len(st.Batches[1]) != 2 {
+		t.Errorf("the sink was offered %v, want the same 2 records twice", st.Batches)
+	}
+	if got := s.ledgerCount(); got != 2 {
+		t.Errorf("the ledger holds %d records, want 2", got)
+	}
+	if got := s.apiCalls(a); got != callsAtCrash {
+		t.Errorf("the ClickUp API was called %d times, %d before the re-drain: the re-drain re-hydrated", got, callsAtCrash)
+	}
+
+	s.release(a.id)
+	released = true
+	for range 20 {
+		if rows := s.outboxRows(); len(rows) != 1 || rows[0].State != outbox.StateDelivered {
+			t.Fatalf("after the dropped request came back the row is %+v, want it still delivered", rows)
+		}
+		s.sleep()
+	}
+}
+
 // Clause 4. A forged signature gets 401 and stores nothing, beside the honest control.
 func TestComposeAForgedSignatureGets401AndStoresNothing(t *testing.T) {
 	s := setupStack(t)
