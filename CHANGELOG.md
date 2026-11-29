@@ -11,6 +11,13 @@ merged is the log in [docs/backlog.md](docs/backlog.md).
 
 ### Added
 
+- Registrars and the renewal sweep (B19, ADR 20). `lawang worker` runs a renewal sweep beside the
+  drain, on one replica at a time (a Postgres advisory lock a crashed holder releases), which
+  renews each due subscription under its own tenant and registers again one the provider has
+  deleted. ClickUp's webhooks are rechecked daily (they do not expire); Slack's registrar proves the
+  workspace with `auth.test` and refuses one another tenant holds. Slack is served when
+  `LAWANG_SLACK_SIGNING_SECRET` is set.
+
 - `lawang worker` drains the outbox (B27). A tenant's sink is configured through `/v1/sink`
   (`PUT`, `GET`, `DELETE`) or `lawang sink`: an http sink's endpoint and bearer token, sealed in
   the vault. `LAWANG_INSECURE_SINKS` allows a plain http endpoint, for a test stack only.

@@ -38,8 +38,15 @@ clean, permission-stamped record delivered exactly once to your memory, search, 
 > verifies the v0 signature inside Slack's five-minute replay window by the edge's own clock, and
 > turns a message into a record whose scope is its conversation, a direct message's included,
 > with Slack's link markup unwrapped before masking reads the text. Its fixtures come from Slack's
-> documentation too, and `serve` does not register it yet: connecting a Slack workspace through
-> `/v1` needs its registrar, which is B19. **All of it is
+> documentation too. A deployment that sets `LAWANG_SLACK_SIGNING_SECRET` serves it, and `/v1`
+> connects a workspace by asking Slack which workspace the tenant's bot token is for, never by
+> taking the operator's word; a workspace another tenant holds is refused. **Registrations are
+> kept alive**: `lawang worker` runs a renewal sweep beside the drain, on one replica at a time
+> (elected by a Postgres advisory lock that a crashed holder releases), which renews what is due
+> under each subscription's own tenant and registers again a webhook somebody deleted at the
+> provider. Neither ClickUp nor Slack lapses a registration, so ClickUp's are rechecked daily and
+> Slack's need nothing; the sweep is tested under a fast-forwarded clock against registrations
+> that do lapse. **All of it is
 > demonstrated together**: [`internal/acceptance`](internal/acceptance) composes the edge,
 > the hub, the ClickUp provider, the pipeline, the drain and the strict sink over a real Postgres
 > and a real socket, with a fake ClickUp API behind the provider, and every line of M1's acceptance

@@ -7,6 +7,7 @@ package hubdb
 
 import (
 	"context"
+	"time"
 )
 
 const candidatesBySubscription = `-- name: CandidatesBySubscription :many
@@ -155,6 +156,52 @@ func (q *Queries) DeleteSubscription(ctx context.Context, arg DeleteSubscription
 	return result.RowsAffected(), nil
 }
 
+const dueSubscriptions = `-- name: DueSubscriptions :many
+SELECT id, tenant_id, provider
+  FROM subscriptions
+ WHERE renew_at <= $1::timestamptz
+ ORDER BY renew_at
+ LIMIT $2
+`
+
+type DueSubscriptionsParams struct {
+	Now     time.Time
+	MaxRows int32
+}
+
+type DueSubscriptionsRow struct {
+	ID       string
+	TenantID string
+	Provider string
+}
+
+// The subscriptions whose renewal is due, across tenants, for the renewal sweep (B19, ADR 20). It
+// runs as lawang_worker, which may read these four columns of this table and nothing else, so it
+// returns which subscription, whose and at which provider (the connection's lock is keyed by the
+// last two), and the sweep reads the rest bound to that tenant.
+//
+// @now is the sweep's own clock and never the server's, so a test can move it. The partial index
+// subscriptions_renew_due serves both the predicate and the order, and the limit bounds one pass.
+func (q *Queries) DueSubscriptions(ctx context.Context, arg DueSubscriptionsParams) ([]DueSubscriptionsRow, error) {
+	rows, err := q.db.Query(ctx, dueSubscriptions, arg.Now, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DueSubscriptionsRow
+	for rows.Next() {
+		var i DueSubscriptionsRow
+		if err := rows.Scan(&i.ID, &i.TenantID, &i.Provider); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSubscriptions = `-- name: ListSubscriptions :many
 SELECT id, tenant_id, provider, resource, workspace_id, external_id
   FROM subscriptions
@@ -214,13 +261,135 @@ func (q *Queries) ListSubscriptions(ctx context.Context, arg ListSubscriptionsPa
 	return items, nil
 }
 
+const recordRenewal = `-- name: RecordRenewal :execrows
+UPDATE subscriptions
+   SET external_id      = $1,
+       secret           = CASE WHEN octet_length($2::bytea) > 0 THEN $2::bytea ELSE secret END,
+       expires_at       = $3::timestamptz,
+       renew_at         = $4::timestamptz,
+       renewal_failures = 0
+ WHERE tenant_id = $5
+   AND id = $6
+   AND external_id = $7
+`
+
+type RecordRenewalParams struct {
+	ExternalID       string
+	Secret           []byte
+	ExpiresAt        *time.Time
+	RenewAt          *time.Time
+	TenantID         string
+	ID               string
+	PreviousExternal string
+}
+
+// Writes what a renewal returned over the row it renewed, bound to its tenant. It matches only
+// while the row still records the registration the sweep renewed (@previous_external): a row that
+// was deleted meanwhile, or registered again by the operator API, is left as it is, and the
+// sweep removes at the provider whatever its renewal created that no row now records.
+//
+// An empty secret is "unchanged": a renewal that only extends a registration has no new one to
+// give, and the column refuses an empty value anyway.
+func (q *Queries) RecordRenewal(ctx context.Context, arg RecordRenewalParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordRenewal,
+		arg.ExternalID,
+		arg.Secret,
+		arg.ExpiresAt,
+		arg.RenewAt,
+		arg.TenantID,
+		arg.ID,
+		arg.PreviousExternal,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const recordRenewalFailure = `-- name: RecordRenewalFailure :execrows
+UPDATE subscriptions
+   SET renewal_failures = renewal_failures + 1,
+       renew_at         = $1::timestamptz
+ WHERE tenant_id = $2
+   AND id = $3
+   AND external_id = $4
+`
+
+type RecordRenewalFailureParams struct {
+	RenewAt          time.Time
+	TenantID         string
+	ID               string
+	PreviousExternal string
+}
+
+// Counts a renewal that failed and puts the next attempt at @renew_at, bound to the tenant, on the
+// same condition as RecordRenewal.
+func (q *Queries) RecordRenewalFailure(ctx context.Context, arg RecordRenewalFailureParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordRenewalFailure,
+		arg.RenewAt,
+		arg.TenantID,
+		arg.ID,
+		arg.PreviousExternal,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const subscriptionForRenewal = `-- name: SubscriptionForRenewal :one
+SELECT id, provider, resource, workspace_id, external_id, expires_at, renew_at, renewal_failures
+  FROM subscriptions
+ WHERE tenant_id = $1
+   AND id = $2
+`
+
+type SubscriptionForRenewalParams struct {
+	TenantID string
+	ID       string
+}
+
+type SubscriptionForRenewalRow struct {
+	ID              string
+	Provider        string
+	Resource        string
+	WorkspaceID     string
+	ExternalID      string
+	ExpiresAt       *time.Time
+	RenewAt         *time.Time
+	RenewalFailures int32
+}
+
+// One subscription as the renewal sweep renews it, bound to its tenant, as the application role.
+// Not the secret: renewing a registration is authenticated with the tenant's API token, and the
+// two candidate queries stay the only readers of that column.
+func (q *Queries) SubscriptionForRenewal(ctx context.Context, arg SubscriptionForRenewalParams) (SubscriptionForRenewalRow, error) {
+	row := q.db.QueryRow(ctx, subscriptionForRenewal, arg.TenantID, arg.ID)
+	var i SubscriptionForRenewalRow
+	err := row.Scan(
+		&i.ID,
+		&i.Provider,
+		&i.Resource,
+		&i.WorkspaceID,
+		&i.ExternalID,
+		&i.ExpiresAt,
+		&i.RenewAt,
+		&i.RenewalFailures,
+	)
+	return i, err
+}
+
 const upsertSubscription = `-- name: UpsertSubscription :one
-INSERT INTO subscriptions (id, tenant_id, provider, resource, workspace_id, external_id, secret)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO subscriptions (id, tenant_id, provider, resource, workspace_id, external_id, secret, expires_at, renew_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7,
+        $8::timestamptz, $9::timestamptz)
 ON CONFLICT (tenant_id, provider, resource) DO UPDATE
-   SET workspace_id = EXCLUDED.workspace_id,
-       external_id  = EXCLUDED.external_id,
-       secret       = EXCLUDED.secret
+   SET workspace_id     = EXCLUDED.workspace_id,
+       external_id      = EXCLUDED.external_id,
+       secret           = EXCLUDED.secret,
+       expires_at       = EXCLUDED.expires_at,
+       renew_at         = EXCLUDED.renew_at,
+       renewal_failures = 0
 RETURNING id, tenant_id, provider, resource, workspace_id, external_id
 `
 
@@ -232,6 +401,8 @@ type UpsertSubscriptionParams struct {
 	WorkspaceID string
 	ExternalID  string
 	Secret      []byte
+	ExpiresAt   *time.Time
+	RenewAt     *time.Time
 }
 
 type UpsertSubscriptionRow struct {
@@ -255,6 +426,9 @@ type UpsertSubscriptionRow struct {
 // of that column in the program, which is what makes encrypting it (B13) a change to them and to
 // one function; a RETURNING list with the secret in it would be a third reader, and one whose
 // value travels on to the operator API (B14). The caller already holds what it just wrote.
+//
+// A registration is new as far as renewal goes, so its expiry and its next renewal are what the
+// registrar said, and the failures the old one had are forgotten.
 func (q *Queries) UpsertSubscription(ctx context.Context, arg UpsertSubscriptionParams) (UpsertSubscriptionRow, error) {
 	row := q.db.QueryRow(ctx, upsertSubscription,
 		arg.ID,
@@ -264,6 +438,8 @@ func (q *Queries) UpsertSubscription(ctx context.Context, arg UpsertSubscription
 		arg.WorkspaceID,
 		arg.ExternalID,
 		arg.Secret,
+		arg.ExpiresAt,
+		arg.RenewAt,
 	)
 	var i UpsertSubscriptionRow
 	err := row.Scan(

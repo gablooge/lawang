@@ -199,8 +199,9 @@ func (a *api) call(ctx context.Context, team, token, method string, query url.Va
 		case errorCode(head.Error):
 			// A short code from Slack's own documented vocabulary ("invalid_auth",
 			// "missing_scope") says what to fix, and it cannot carry a secret or a stranger's
-			// sentence, so it is the one piece of the answer that is kept.
-			return fmt.Errorf("%w: %s", ErrAPI, head.Error)
+			// sentence, so it is the one piece of the answer that is kept. It is kept as an
+			// errorCodeErr, so that a caller can act on the code without matching text.
+			return fmt.Errorf("%w: %w", ErrAPI, errorCodeErr(head.Error))
 		default:
 			return fmt.Errorf("%w: Slack refused the call", ErrAPI)
 		}
@@ -210,6 +211,12 @@ func (a *api) call(ctx context.Context, team, token, method string, query url.Va
 	}
 	return nil
 }
+
+// errorCodeErr is one of Slack's error codes, as an error. Only call makes one, and only from a
+// string errorCode has accepted.
+type errorCodeErr string
+
+func (e errorCodeErr) Error() string { return string(e) }
 
 // errorCode reports whether s has the shape of one of Slack's error codes: 1 to 64 of a-z and
 // underscore.

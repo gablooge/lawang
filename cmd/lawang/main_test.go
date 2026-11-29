@@ -602,6 +602,8 @@ func TestTheWorkerDrainsUntilItIsStopped(t *testing.T) {
 			return "text"
 		case "LAWANG_INSECURE_SINKS":
 			return "true"
+		case "LAWANG_PUBLIC_BASE_URL":
+			return "https://lawang.example.test"
 		}
 		return ""
 	}
@@ -638,6 +640,42 @@ func TestTheWorkerDrainsUntilItIsStopped(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), `msg="drain stopped"`) {
 		t.Errorf("the worker did not say it stopped: %s", errOut.String())
+	}
+	// The renewal sweep runs beside the drain (B19, ADR 20), and stops with it.
+	// Sweeper.Run logs both, so neither is there unless the sweep really ran.
+	for _, said := range []string{`msg="sweep started"`, `msg="sweep stopped"`} {
+		found := false
+		for _, line := range strings.Split(errOut.String(), "\n") {
+			found = found || strings.Contains(line, said) && strings.Contains(line, "sweep=renewal")
+		}
+		if !found {
+			t.Errorf("the worker did not log %s for the renewal sweep: %s", said, errOut.String())
+		}
+	}
+}
+
+// TestTheWorkerRefusesToStartWithoutAPublicBaseURL. Its renewal sweep updates every ClickUp
+// webhook to point at the public URL, so a worker with none would fail every recheck for ever,
+// and never bring back a webhook somebody deleted. It refuses at start instead, naming the
+// variable, before it connects to anything.
+func TestTheWorkerRefusesToStartWithoutAPublicBaseURL(t *testing.T) {
+	getenv := func(k string) string {
+		switch k {
+		case "LAWANG_DATABASE_URL":
+			return "postgres://lawang@127.0.0.1:1/lawang"
+		case "LAWANG_VAULT_KEY":
+			return testVaultKey
+		}
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out, errOut bytes.Buffer
+	if code := run(ctx, []string{"worker"}, getenv, &out, &errOut); code == 0 {
+		t.Fatalf("the worker started without LAWANG_PUBLIC_BASE_URL: %s", errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "LAWANG_PUBLIC_BASE_URL") || strings.Contains(errOut.String(), "127.0.0.1:1") {
+		t.Errorf("the refusal does not name the variable, or got as far as the database: %s", errOut.String())
 	}
 }
 

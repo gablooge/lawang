@@ -67,6 +67,13 @@ type Config struct {
 	// plain http. It is false unless it is asked for by name, in every environment.
 	InsecureProviderAPIs bool
 
+	// SlackSigningSecret is LAWANG_SLACK_SIGNING_SECRET: the signing secret of the one Slack app
+	// this deployment serves (ADR 19 decision 2), or empty when the deployment serves no Slack.
+	// serve and the worker register the Slack provider only when it is set (ADR 20): it is what
+	// every Slack subscription row is verified with and what a URL challenge is checked against.
+	// It is secret material, so LogValue and String say whether it is set and never what it is.
+	SlackSigningSecret string //nolint:gosec // G117: a secret on purpose; neither printing method prints it, and TestConfigNeverPrintsTheSlackSigningSecret holds them to that
+
 	// InsecureSinks is LAWANG_INSECURE_SINKS: whether a tenant's sink endpoint may be plain http.
 	// The operator API refuses to store such an endpoint without it, and the worker refuses to
 	// build a sink from one (internal/tenantsink, ADR 18). It is false unless it is asked for by
@@ -138,7 +145,9 @@ func Variables() []Variable {
 				"signed URL from them would let a sender pick part of what it signed.",
 			Default: "none. serve refuses to start when a registered provider's signature covers " +
 				"the URL, because every one of its deliveries would be answered 401. With no such " +
-				"provider registered it starts and serves as usual.",
+				"provider registered it starts and serves as usual. The worker refuses to start " +
+				"without it, because its renewal sweep points every ClickUp webhook at it once a day: " +
+				"give the worker exactly serve's value, or the recheck repoints the webhooks.",
 		},
 		{
 			Name: "LAWANG_VAULT_KEY",
@@ -160,6 +169,17 @@ func Variables() []Variable {
 				"it must be https unless LAWANG_INSECURE_PROVIDER_APIS is true. A test stack sets it " +
 				"to a fake ClickUp.",
 			Default: DefaultClickUpAPIURL,
+		},
+		{
+			Name: "LAWANG_SLACK_SIGNING_SECRET",
+			Doc: "The signing secret of the one Slack app this deployment serves, from the app's " +
+				"Basic Information page: 16 to 256 ASCII letters and digits. Setting it is what " +
+				"turns Slack on: serve and the worker register the Slack provider only when it is " +
+				"set, every Slack delivery is verified with it, and the URL challenge Slack sends " +
+				"when the request URL is configured is checked against it. Keep it in the " +
+				"deployment's secret store; it is never logged.",
+			Default: "none: Slack is not served, and /ingress/slack answers 404 like any provider " +
+				"this deployment does not serve.",
 		},
 		{
 			Name: "LAWANG_INSECURE_PROVIDER_APIS",
@@ -218,6 +238,8 @@ func (c Config) LogValue() slog.Value {
 		slog.String("clickup_api_url", c.ClickUpAPIURL),
 		slog.Bool("insecure_provider_apis", c.InsecureProviderAPIs),
 		slog.Bool("insecure_sinks", c.InsecureSinks),
+		// Whether it is set, never what it is.
+		slog.Bool("slack_signing_secret_set", c.SlackSigningSecret != ""),
 	)
 }
 
@@ -324,6 +346,14 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 	}
 
+	if v := getenv("LAWANG_SLACK_SIGNING_SECRET"); v != "" {
+		if err := checkSigningSecret(v); err != nil {
+			errs = append(errs, fmt.Errorf("LAWANG_SLACK_SIGNING_SECRET: %w", err))
+		} else {
+			cfg.SlackSigningSecret = v
+		}
+	}
+
 	switch v := getenv("LAWANG_INSECURE_SINKS"); v {
 	case "", "false":
 	case "true":
@@ -357,6 +387,23 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, errors.Join(errs...)
 	}
 	return cfg, nil
+}
+
+// checkSigningSecret holds a provider app's signing secret to 16 to 256 ASCII letters and digits.
+// Slack's is 32 hex digits today; the bounds leave room for a change of format and still refuse a
+// value pasted with its newline, its quotes or a "KEY=" in front, which would verify nothing and
+// answer 401 to every delivery. The error does not quote the value.
+func checkSigningSecret(v string) error {
+	if len(v) < 16 || len(v) > 256 {
+		return errors.New("must be 16 to 256 characters")
+	}
+	for i := range len(v) {
+		c := v[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return errors.New("must be ASCII letters and digits only, with nothing around it")
+		}
+	}
+	return nil
 }
 
 // checkProviderAPIURL holds a provider API URL to an origin: http or https, a host, an optional
@@ -418,7 +465,7 @@ func checkListenAddr(raw string) error {
 // # Normalizing the result again must return it unchanged
 //
 // The same value goes through this function more than once in a running deployment: Load
-// normalizes the variable, ingress.New normalizes what Load stored, and a Registrar (B13, B18)
+// normalizes the variable, ingress.New normalizes what Load stored, and a Registrar (ClickUp's)
 // registers what Load stored with the provider. If a second pass moved the string, the URL the
 // provider signs and the URL the edge verifies against would be different strings and every
 // delivery would be a 401 with nothing to see. So every rule here is idempotent in itself: what

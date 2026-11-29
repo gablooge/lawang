@@ -3,14 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"log/slog"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/gablooge/lawang/internal/config"
+	"github.com/gablooge/lawang/internal/provider"
 	"github.com/gablooge/lawang/internal/provider/clickup"
 	"github.com/gablooge/lawang/internal/provider/clickup/clickuptest"
+	"github.com/gablooge/lawang/internal/provider/slack"
 	"github.com/gablooge/lawang/internal/vault"
 )
 
@@ -52,6 +55,35 @@ func TestTheRegistryBothRolesBuildAnnouncesTheInsecureSinkSwitch(t *testing.T) {
 		case !on && n != 0:
 			t.Errorf("with the switch off the log is %q, want nothing about it", buf.String())
 		}
+	}
+}
+
+// TestSlackIsServedOnlyWithASigningSecret (ADR 20). Without the one Slack app's signing secret no
+// workspace can be registered and no challenge checked, so the registry both roles build holds
+// Slack only when LAWANG_SLACK_SIGNING_SECRET is set, and then as a registrar.
+func TestSlackIsServedOnlyWithASigningSecret(t *testing.T) {
+	t.Parallel()
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	without, err := newRegistry(config.Config{ClickUpAPIURL: config.DefaultClickUpAPIURL}, nil, discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := without.Lookup(slack.Key); ok {
+		t.Error("Slack is served with no signing secret")
+	}
+	with, err := newRegistry(config.Config{ClickUpAPIURL: config.DefaultClickUpAPIURL, SlackSigningSecret: "0123456789abcdef0123456789abcdef"}, nil, discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, ok := with.Lookup(slack.Key)
+	if !ok {
+		t.Fatal("Slack is not served with a signing secret")
+	}
+	if _, ok := e.Provider().(provider.Registrar); !ok {
+		t.Error("the Slack provider served is not a registrar, so /v1 could not connect a workspace")
+	}
+	if _, ok := with.Lookup(clickup.Key); !ok {
+		t.Error("ClickUp is no longer served beside Slack")
 	}
 }
 

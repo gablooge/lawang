@@ -68,6 +68,8 @@ type connections struct {
 	reg   *provider.Registry
 	vault vault.Vault
 	subs  *hub.Subscriptions
+	// lockCheck is the interval of the connection lock a deletion holds (Options.LockCheck).
+	lockCheck time.Duration
 
 	// locks serializes the lifecycle of one connection within this process: a completion and a
 	// deletion of the same connection that interleaved could each act on a subscription list the
@@ -402,6 +404,20 @@ func (c *connections) remove(ctx context.Context, t tenancy.ID, key string) erro
 	}
 	unlock := c.lock(t, e.Key())
 	defer unlock()
+	// Across processes too, against the renewal sweep (ADR 20, decision 4): while both lock
+	// sessions live, a renewal in flight is finished, and what it wrote is read below and
+	// deregistered, before anything is removed; and no renewal of this connection starts until
+	// the deletion is done. Either session lost part of the way frees the lock under the other
+	// side, which can leave one webhook no row records; the fence for that is #75's. Without it, a renewal
+	// that found the webhook just deregistered here would create a new one, record it, and have
+	// its row deleted under it, leaving a webhook posting with no row and no credential.
+	return c.db.WithConnectionLock(ctx, t, e.Key(), c.lockCheck, func(ctx context.Context) error {
+		return c.removeLocked(ctx, t, e)
+	})
+}
+
+// removeLocked is remove, holding the connection's lock.
+func (c *connections) removeLocked(ctx context.Context, t tenancy.ID, e provider.Entry) error {
 	if _, err := c.get(ctx, t, e.Key()); err != nil {
 		return err
 	}

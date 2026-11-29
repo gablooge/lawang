@@ -126,6 +126,7 @@ func TestLoadErrorsNeverEchoAnyValue(t *testing.T) {
 		"LAWANG_CLICKUP_API_URL",
 		"LAWANG_INSECURE_PROVIDER_APIS",
 		"LAWANG_INSECURE_SINKS",
+		"LAWANG_SLACK_SIGNING_SECRET",
 	}
 
 	for _, name := range validated {
@@ -282,12 +283,16 @@ func readBy(base map[string]string) map[string]bool {
 // validSamples are values Load accepts for the variables that are not enumerations. An enumerated
 // variable needs none: its states come from Variable.Values.
 var validSamples = map[string][]string{
-	"LAWANG_DATABASE_URL":    {"postgres://app@db/lawang", "postgresql://app@db:5432/lawang"},
-	"LAWANG_LISTEN_ADDR":     {":9000", "127.0.0.1:9000"},
-	"LAWANG_PUBLIC_BASE_URL": {"https://lawang.example.test", "https://lawang.example.test/prefix"},
-	"LAWANG_CLICKUP_API_URL": {"https://clickup.example.test:8443"},
-	"LAWANG_VAULT_KEY":       {testVaultKey, otherTestVaultKey},
+	"LAWANG_DATABASE_URL":         {"postgres://app@db/lawang", "postgresql://app@db:5432/lawang"},
+	"LAWANG_LISTEN_ADDR":          {":9000", "127.0.0.1:9000"},
+	"LAWANG_PUBLIC_BASE_URL":      {"https://lawang.example.test", "https://lawang.example.test/prefix"},
+	"LAWANG_CLICKUP_API_URL":      {"https://clickup.example.test:8443"},
+	"LAWANG_VAULT_KEY":            {testVaultKey, otherTestVaultKey},
+	"LAWANG_SLACK_SIGNING_SECRET": {testSlackSigningSecret},
 }
+
+// testSlackSigningSecret is the shape of a Slack signing secret, and nobody's.
+const testSlackSigningSecret = "0123456789abcdef0123456789abcdef"
 
 // recordingBases is the full cross product of the states of every documented variable: unset,
 // each accepted value (or each valid sample), and one refused value. It is a product and not a
@@ -843,5 +848,69 @@ func TestTheInsecureSinkSwitchIsItsOwn(t *testing.T) {
 	if _, err := load(map[string]string{"LAWANG_INSECURE_SINKS": "yes"}); err == nil ||
 		!strings.Contains(err.Error(), "LAWANG_INSECURE_SINKS") {
 		t.Errorf("an unlisted value: err = %v, want a refusal naming the variable", err)
+	}
+}
+
+// TestTheSlackSigningSecretIsHeldToItsShape. It is what every Slack delivery is verified with, so
+// a value pasted with its newline, its quotes or its "KEY=" would answer 401 to all of them: it is
+// refused at start, by name, without being quoted.
+func TestTheSlackSigningSecretIsHeldToItsShape(t *testing.T) {
+	t.Parallel()
+	load := func(v string) (Config, error) {
+		return Load(env(map[string]string{
+			"LAWANG_DATABASE_URL": "postgres://app@db/lawang", "LAWANG_VAULT_KEY": testVaultKey,
+			"LAWANG_SLACK_SIGNING_SECRET": v,
+		}))
+	}
+	cfg, err := load(testSlackSigningSecret)
+	if err != nil || cfg.SlackSigningSecret != testSlackSigningSecret {
+		t.Fatalf("a signing secret of the right shape: %q, %v", cfg.SlackSigningSecret, err)
+	}
+	for _, v := range []string{
+		"0123456789abcde", // 15
+		strings.Repeat("a", 257),
+		testSlackSigningSecret + "\n",
+		`"` + testSlackSigningSecret + `"`,
+		"SLACK_SIGNING_SECRET=" + testSlackSigningSecret,
+		" " + testSlackSigningSecret,
+		"0123456789abcdef-0123456789abcdef",
+	} {
+		_, err := load(v)
+		if err == nil {
+			t.Errorf("Load accepted %q as a signing secret", v)
+			continue
+		}
+		if !strings.Contains(err.Error(), "LAWANG_SLACK_SIGNING_SECRET") || strings.Contains(err.Error(), testSlackSigningSecret[:16]) {
+			t.Errorf("the refusal does not name the variable, or quotes the value: %v", err)
+		}
+	}
+	if cfg, err := load(""); err != nil || cfg.SlackSigningSecret != "" {
+		t.Errorf("no signing secret: %q, %v, want none, which is a deployment that serves no Slack", cfg.SlackSigningSecret, err)
+	}
+}
+
+// TestConfigNeverPrintsTheSlackSigningSecret. The printing methods say whether it is set and
+// never what it is.
+func TestConfigNeverPrintsTheSlackSigningSecret(t *testing.T) {
+	t.Parallel()
+	cfg, err := Load(env(map[string]string{
+		"LAWANG_DATABASE_URL": "postgres://app@db/lawang", "LAWANG_VAULT_KEY": testVaultKey,
+		"LAWANG_SLACK_SIGNING_SECRET": testSlackSigningSecret,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	slog.New(slog.NewJSONHandler(&buf, nil)).Info("config", "cfg", cfg)
+	for how, text := range map[string]string{
+		"%v": fmt.Sprintf("%v", cfg), "%+v": fmt.Sprintf("%+v", cfg), "%#v": fmt.Sprintf("%#v", cfg),
+		"a log line": buf.String(),
+	} {
+		if strings.Contains(text, testSlackSigningSecret) {
+			t.Errorf("%s prints the signing secret: %s", how, text)
+		}
+	}
+	if !strings.Contains(buf.String(), `"slack_signing_secret_set":true`) {
+		t.Errorf("the log line does not say the signing secret is set: %s", buf.String())
 	}
 }

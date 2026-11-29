@@ -249,6 +249,23 @@ paths:
         removed left in place, the credential included, so the same request can be repeated: 400
         when the provider refused the stored credential (complete the connection again with one
         that works, then delete), 502 when the provider did not answer as it should.
+
+        A deletion waits for a renewal of the connection's subscriptions that is in flight (the
+        worker's renewal sweep), and deregisters what that renewal wrote. That holds while the
+        renewal's lock session lives; if the worker loses it in the middle of a renewal, a deletion
+        can overlap it and one webhook can be left at the provider that no row records, so check
+        the provider's webhook list after the worker reports a lost sweep lock. 503 here also means
+        the deletion waited longer than the request for a slow renewal, or that its own lock was
+        lost and the loss was noticed before it finished ("run the request again"); either is safe
+        to repeat. A deletion whose lock is lost and that finishes before the loss is noticed (up to
+        ten seconds) answers 200, and a renewal running in that window can leave one webhook that
+        no row records and that repeating the request cannot remove; the fence for that is issue
+        #75's.
+
+        **Slack: uninstall the app from the workspace as well.** Lawang registers nothing per
+        workspace at Slack, so nothing is deregistered there: the deployment's Slack app keeps
+        sending the workspace's events until it is uninstalled from it, and each of them is parked
+        as unowned.
       responses:
         '200':
           description: The connection is gone, and nothing is registered for it at the provider.
@@ -292,9 +309,11 @@ paths:
         done, the error says so.
 
         409 means what the provider issued cannot be stored next to what the tenant already has (a
-        subscription another row records); somebody has to look at it, and repeating the request
-        does not help. 503 is a deployment that cannot register at all (no `LAWANG_PUBLIC_BASE_URL`)
-        or a request that ran out of time.
+        subscription another row records), or, for Slack, that another tenant already holds the
+        workspace the token belongs to ("another tenant already holds this workspace"); somebody
+        has to look at it, and repeating the request does not help. 503 is a deployment that cannot
+        register at all (no `LAWANG_PUBLIC_BASE_URL` for ClickUp, no `LAWANG_SLACK_SIGNING_SECRET`
+        for Slack) or a request that ran out of time.
       requestBody:
         required: true
         content:

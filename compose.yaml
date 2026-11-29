@@ -29,7 +29,10 @@
 #             ClickUp's webhooks at fake-clickup, never at api.clickup.com (LAWANG_CLICKUP_API_URL,
 #             below), and tells the fake to post them to http://serve:8080/ingress/clickup.
 #   worker    the drain: it claims what serve stored, hydrates it from fake-clickup, and posts the
-#             records to the sink each tenant's operator configured (PUT /v1/sink, ADR 18).
+#             records to the sink each tenant's operator configured (PUT /v1/sink, ADR 18). And
+#             the renewal sweep beside it (ADR 20), which rechecks each ClickUp webhook at
+#             fake-clickup a day after it was registered, so a stack that runs for less than a
+#             day never sees one. Slack is not served here: LAWANG_SLACK_SIGNING_SECRET is unset.
 #   fake-clickup
 #             ClickUp's API as the Go fakes answer it (internal/stackfakes): the registration
 #             endpoints of clickuptest, the two hydration endpoints of the acceptance suite's
@@ -86,6 +89,9 @@ x-lawang: &lawang
     # LAWANG_INSECURE_PROVIDER_APIS says by name; serve and the worker both warn at start while it
     # is set. The sink of every tenant here is the stub sink, over plain http for the same reason
     # (LAWANG_INSECURE_SINKS). The public base URL is where the fake is told to post webhooks.
+    # It is set here, once, for serve and the worker alike, because the two must agree: the
+    # worker refuses to start without it, and its renewal sweep points every ClickUp webhook at
+    # it once a day (ADR 20).
     # A real deployment sets none of the three switches and its own public URL.
     LAWANG_CLICKUP_API_URL: http://fake-clickup:8080
     LAWANG_INSECURE_PROVIDER_APIS: "true"

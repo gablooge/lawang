@@ -185,7 +185,20 @@ Every webhook is deregistered at the provider first, each subscription row delet
 webhook, then the credential is revoked and the connection deleted. If the provider refuses a
 deregistration, the deletion stops there with everything not yet removed left in place, and the
 same request can be repeated (400: complete the connection again with a token that works first;
-502: the provider did not answer as it should).
+502: the provider did not answer as it should). A deletion waits for a renewal of the
+connection's subscriptions that is in flight, and deregisters what that renewal wrote, as long as
+the renewal's lock session lives; if the worker loses it in the middle of a renewal, one webhook
+can be left at the provider that no row records, so check the provider's webhook list after the
+worker reports a lost sweep lock. A 503 means the deletion waited longer than the request for a
+slow renewal, or that its own lock was lost and the loss was noticed before it finished ("run the
+request again"): repeat it. A deletion whose lock is lost and that finishes before the loss is
+noticed (up to ten seconds) answers 200, and a renewal running in that window can leave one
+webhook that no row records and that repeating the request cannot remove; the fence for that is
+issue #75's.
+
+**For Slack, uninstall the app from the workspace as well.** Lawang registers nothing per
+workspace at Slack, so a deletion deregisters nothing there, and the deployment's Slack app keeps
+sending the workspace's events, each of them parked as unowned, until it is uninstalled.
 
 ```sh
 curl -sS -H @"$LAWANG_AUTH" -X DELETE "$LAWANG_API_URL/v1/connections/clickup"
@@ -282,7 +295,7 @@ Every error is `{"error": "..."}`. What each status asks of you:
 | 400 | The body, or the credential, is wrong: not exactly one JSON object with the fields the endpoint takes, an empty field, whitespace at either end of a value, or a token the provider refused | Fix the request; the message names the field, never the value |
 | 401 | No operator credential, or one that is malformed, revoked or unknown | Issue a credential and send it in one `Authorization: Bearer` header |
 | 404 | A provider this deployment does not serve, a connection or a sink the tenant does not have, or a path that is no endpoint (`/v1` itself and any method a path does not take included) | Check the provider key and the path |
-| 409 | What the provider issued does not fit what the tenant already has, or what is stored as the tenant's sink is not a sink's configuration | Look at the tenant's subscriptions, or put the sink again; repeating does not help |
+| 409 | What the provider issued does not fit what the tenant already has, another tenant already holds the Slack workspace the token belongs to, or what is stored as the tenant's sink is not a sink's configuration | Look at the tenant's subscriptions, or put the sink again; repeating does not help |
 | 500 | Something unexpected; the cause is in `serve`'s log | Read the log |
 | 502 | The provider's API did not complete the call; the cause is in `serve`'s log | Repeat later |
 | 503 | The deployment cannot register webhooks (`LAWANG_PUBLIC_BASE_URL` unset), the request ran out of time (25 seconds by default), or the vault did not answer | Fix the configuration, or repeat |
