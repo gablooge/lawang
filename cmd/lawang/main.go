@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,14 +21,16 @@ const usageHead = `Usage: lawang <command>
 
 Commands:
   serve     run the operator API and the webhook edge
-  worker    drain the outbox and run the maintenance sweeps (NOT WIRED UP YET: the drain is a
-            package, and the command needs a sink per tenant, which nothing configures yet)
+  worker    drain the outbox into each tenant's sink (the one PUT /v1/sink configured); the
+            maintenance sweeps are not run yet
   migrate   apply database migrations, as the non-superuser application role
             "migrate bootstrap" prints the one-time SQL an administrator runs first
   operator  "operator issue <tenant>" creates the tenant if needed and prints a new operator
             credential for the /v1 API, once; "operator revoke <tenant>" revokes all of them
   connect   "connect <provider>" connects the tenant of LAWANG_OPERATOR_TOKEN to a provider
             through a running serve, with the credential from the environment (below)
+  sink      configures the sink of the tenant of LAWANG_OPERATOR_TOKEN through a running serve,
+            with the endpoint and token from the environment (below)
   version   print the version
   help      print this text (also -h and --help)
 
@@ -63,13 +64,10 @@ func buildUsage(vars []config.Variable) string {
 		fmt.Fprintf(&b, "      default: %s\n", v.Default)
 	}
 	b.WriteString(connectUsage)
+	b.WriteString(sinkUsage)
 	b.WriteString(usageExitCodes)
 	return b.String()
 }
-
-// errNotBuilt marks a role whose backlog item has not landed yet. It exits non-zero so nothing can
-// mistake a stub for a running role.
-var errNotBuilt = errors.New("not built yet, see docs/backlog.md")
 
 // refuseArguments reports anything after the command name as a usage error, and says whether it
 // did. A command that takes an argument handles it before this check runs, so whatever reaches
@@ -139,6 +137,16 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 			return 1
 		}
 		return 0
+	case "sink":
+		// A client of /v1 too, for the same reason.
+		if refuseArguments(stderr, args) {
+			return 2
+		}
+		if err := configureSink(ctx, getenv, stdout); err != nil {
+			fmt.Fprintf(stderr, "lawang: sink: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 
 	var cmd func(context.Context, config.Config, *slog.Logger) error
@@ -146,7 +154,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	case "serve":
 		cmd = serve
 	case "worker":
-		cmd = func(context.Context, config.Config, *slog.Logger) error { return errNotBuilt }
+		cmd = runWorker
 	case "migrate":
 		cmd = migrate
 	case "operator":

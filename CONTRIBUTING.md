@@ -75,9 +75,11 @@ make compose-down    # stops it and keeps the database
 |---|---|
 | `postgres` | Postgres 17, reachable only inside the stack. Its init hook runs the bootstrap and sets the `lawang` role's password from a secret, once, on an empty volume |
 | `migrate` | `lawang migrate`, once, as the non-superuser role `lawang` |
-| `serve` | the webhook edge, the `/v1` operator API and `/healthz`, on `127.0.0.1:8080`. It registers ClickUp against `api.clickup.com` unless `LAWANG_CLICKUP_API_URL` says otherwise |
-| `fake-clickup` | ClickUp's API as the acceptance suite fakes it, from the ClickUp fixtures, reachable only inside the stack at `http://fake-clickup:8080` |
-| `worker` | behind `--profile worker`: the command still answers "not built yet", because nothing configures a sink per tenant yet |
+| `serve` | the webhook edge, the `/v1` operator API and `/healthz`, on `127.0.0.1:8080`. It registers ClickUp's webhooks at `fake-clickup` (`LAWANG_CLICKUP_API_URL`), never at `api.clickup.com` |
+| `worker` | the drain: it hydrates from `fake-clickup` and delivers to each tenant's sink, the one `PUT /v1/sink` (or `lawang sink`) configured |
+| `fake-clickup` | a fake ClickUp (`internal/stackfakes`): registration, the fixtures' task and comments, and every call counted per account. API on 8080, control on 9090, neither published |
+| `stub-sink` | the strict stub sink behind the http sink's wire protocol, at `http://stub-sink:8080/records`, control on 9090, neither published |
+| `acceptance` | behind `--profile acceptance`: the M1 acceptance suite against the stack, which `make compose-acceptance` runs |
 
 - **Secrets.** `make compose-env` (which `compose-up` runs) writes `.env` with two database
   passwords and a vault key, owner-only, and never overwrites it, because the database volume was
@@ -95,13 +97,19 @@ make compose-down    # stops it and keeps the database
   for `serve` only until the process runs: the image has no shell or HTTP client for a
   healthcheck, and serve binds a moment later, after its database preflight. Retry the first
   request.
+- **This is a test stack.** It sets `LAWANG_INSECURE_PROVIDER_APIS` and `LAWANG_INSECURE_SINKS`,
+  because neither fake has a certificate, and serve and the worker warn about both at start. A
+  real deployment sets neither.
+- **`make compose-acceptance`** runs the M1 acceptance suite against a throwaway copy of the
+  stack, after connecting a tenant inside it with `lawang operator issue`, `lawang sink` and
+  `lawang connect clickup` (`compose.yaml` shows the commands).
 - **`make compose-smoke`** starts a throwaway copy under its own project name, ports, image tag
   and secrets, and removes it again. It checks:
   - the image: its version, a non-root user, a static binary, and the Go minor version
     `go.mod` names;
   - the refusals and the migrations;
   - `/healthz`, and that `/v1` asks for an operator credential;
-  - the fake API, including near-miss paths;
+  - the worker draining, and both fakes, including near-miss paths and their refusals;
   - the hardening of the containers that ran: read-only, no capabilities, no-new-privileges.
 
   It is not part of `make check`, because it builds an image.

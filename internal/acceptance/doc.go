@@ -7,6 +7,12 @@
 // registered webhook stored for its tenant, and a scan of every table after a full connect for the
 // API token and the operator token. It runs in CI and has no live half.
 //
+// And it holds the M1 suite a second time, against the compose stack ([compose_m1_test.go], backlog
+// item B27, ADR 18): the same five clauses, driven over HTTP from a container on the stack's
+// network, with the stack's own serve, worker, fake ClickUp and stub sink in place of the
+// in-process wiring. It is behind the `compose` build tag and LAWANG_COMPOSE_ACCEPTANCE, and
+// "make compose-acceptance" is what runs it.
+//
 // It has no code of its own. Everything is in the test files, because the suite composes packages
 // that are already built rather than adding anything to the program, and nothing the program runs
 // may depend on a test harness.

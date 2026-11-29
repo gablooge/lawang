@@ -1,5 +1,10 @@
 version: "2"
 
+# The compose acceptance suite is behind its own build tag, and is linted like every other test.
+run:
+  build-tags:
+    - compose
+
 linters:
   enable:
     - bodyclose
