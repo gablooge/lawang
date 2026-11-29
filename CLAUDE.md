@@ -22,6 +22,11 @@ and nothing that points at a machine of theirs.
 - Gatherlane: an optional status board for agent fleets. Where its `gatherlane` command is
   installed, each agent reports its status and checks its pause flag, as the "Gatherlane status"
   section of its file says. Where it is not, the agents skip that section and say so.
+  The ids, named here because a reviewer or implementer defined outside this repository reports
+  only when this file names its id:
+  - Gatherlane id for implementer: lawang/implementer
+  - Gatherlane id for pr-reviewer: lawang/pr-reviewer
+  - Gatherlane id for bizdev: lawang/bizdev
 
 ## "Continue" means
 
