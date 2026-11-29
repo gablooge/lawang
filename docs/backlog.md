@@ -113,7 +113,7 @@ only the days up to the last merge are counted (Sep 18 to Oct 4 inclusive, 17 da
 Sep 18 anchor the 2.27 uses; the same recipe anchored at the first merge instead, Sep 19, is 16
 days and gives 1.45), and five items over the best two days, Sep 19 to Sep 20, four of them merging
 on Sep 19 alone. Building on either would repeat the mistake the wait table in
-[`growth/drafts/CONTRIBUTING.md`](../growth/drafts/CONTRIBUTING.md) made three times, in `6423935`,
+the `CONTRIBUTING.md` draft made three times, in `6423935`,
 `10a951a` and `c0da12e`: a figure that looks measured and is not.
 
 **There is no buffer.** Fifteen items at 2.27 days is 34.1 days and the window is 34, so the next

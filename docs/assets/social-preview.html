@@ -1,0 +1,33 @@
+<!doctype html>
+<!-- Source of docs/assets/social-preview.png, the repository social preview (1280x640). Render: chrome --headless=new --hide-scrollbars --force-device-scale-factor=1 --window-size=1280,640 --screenshot=social-preview.png social-preview.html -->
+<html><head><meta charset="utf-8">
+<style>
+  html,body{margin:0;width:1280px;height:640px;overflow:hidden}
+  body{background:#0d1117;color:#e6edf3;font-family:-apple-system,"SF Pro Display","Helvetica Neue",Arial,sans-serif;
+       display:flex;flex-direction:column;justify-content:center;padding:0 96px;box-sizing:border-box;position:relative}
+  .eyebrow{font:600 22px/1 "SF Mono",Menlo,monospace;color:#7ee2b8;letter-spacing:.08em;text-transform:uppercase}
+  h1{font-size:132px;line-height:1;margin:22px 0 26px;font-weight:800;letter-spacing:-.03em}
+  p{font-size:36px;line-height:1.3;margin:0;color:#c9d1d9;max-width:900px}
+  .flow{display:flex;align-items:center;gap:18px;margin-top:54px;font:500 24px/1 "SF Mono",Menlo,monospace;color:#8b949e}
+  .chip{border:2px solid #30363d;border-radius:12px;padding:14px 20px;color:#e6edf3;background:#161b22}
+  .chip.k{border-color:#7ee2b8;color:#7ee2b8}
+  .arrow{color:#484f58;font-size:30px}
+  .gate{position:absolute;right:96px;top:110px;width:220px;height:260px}
+  .foot{position:absolute;left:96px;bottom:44px;font:500 22px/1 "SF Mono",Menlo,monospace;color:#6e7681}
+</style></head>
+<body>
+  <svg class="gate" viewBox="0 0 220 260" fill="none" stroke-width="10" stroke-linecap="round">
+    <path d="M20 250 V70 Q110 -10 200 70 V250" stroke="#30363d"/>
+    <path d="M60 250 V95 Q110 45 160 95 V250" stroke="#7ee2b8"/>
+    <path d="M20 250 H200" stroke="#30363d"/>
+  </svg>
+  <div class="eyebrow">Open source · Go · PostgreSQL</div>
+  <h1>Lawang</h1>
+  <p>Permission-aware SaaS connectors for AI memory.</p>
+  <div class="flow">
+    <span class="chip">SaaS change</span><span class="arrow">→</span>
+    <span class="chip k">record + who may see it</span><span class="arrow">→</span>
+    <span class="chip">your index, exactly once</span>
+  </div>
+  <div class="foot">github.com/gablooge/lawang</div>
+</body></html>
