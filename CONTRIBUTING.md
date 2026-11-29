@@ -1,9 +1,5 @@
 # Contributing to Lawang
 
-> **This file is a draft.** It lives in `growth/drafts/` and is not in force. It takes effect only
-> if the maintainer moves it to the repository root. Passages marked
-> `[maintainer: confirm or change]` are claims only they can settle. Delete this block and those
-> markers on the way.
 
 Thank you for looking at this. This page says what you need, how to run the checks, and what kind
 of review your pull request will get. Please read the review section: it is not the usual one.
@@ -196,42 +192,12 @@ delta reviews. This is normal here and it is not a judgement on your change, but
 exchange is longer than one review, and all of it is on the record in public.
 
 **How long it takes.** This depends on whether your change is on the backlog queue, and a change
-from outside the project is not. Measured from this repository's own pull requests on 2026-10-04:
-
-| Kind of pull request | First review | Opened to merged |
-|---|---|---|
-| A backlog item, in queue order. Ten so far | 16 to 103 minutes, every one of them | 4 hours 34 minutes to 12 days. The two slowest are #48 and #49, and the reason is below |
-| Everything else. Seven so far | 16 minutes to 15 days. Three were read within eight hours (#33, #44, #51), three waited two weeks (#35, #45, #46), and #34 was merged with no review posted at all | #33, #34, #44 and #51 merged inside a day. #46 merged 14 days 8 hours after it was opened, on the day its first review arrived. #35 and #45 are still open |
-
-So the honest recent range for a pull request from outside the queue is **days to weeks**, and the
-longest wait on record is the one a contributor would be in. One person maintains this in their
-spare time. There is no service level agreement, no promise and no target: the table is a
-measurement of the past, not a commitment about the future, and it may get better or worse.
-
-**What the second row really measures**, because the label is wider than the thing. It is not
-"not a backlog item". Four pull requests outside the queue were handled as fast as anything in it.
-The three that waited two weeks (#35 waited 15 days, #45 and #46 waited 14 days each) are
-documentation and growth branches, opened within two days of each other, and they were parked
-while the queue ran. #46 then merged an hour after its first review finally arrived, which is the
-shape of the whole row: the wait is until somebody sits down, and after that it is quick. So the
-split is between what the maintainer was working on at the time and what was parked. Your pull
-request will in practice be the parked kind, which is why days to weeks is the number to plan for,
-but the mechanism is attention and not a rule about labels.
-
-**And the eleven days in the first row are not a stacking delay.** #48 was opened on
-2026-09-21T01:23:45Z, first reviewed 41 minutes later, approved at 03:04:26Z, and approved again
-after a close-out delta review at 04:34:58Z. It then sat approved, green and unblocked until it
-was merged on 2026-10-02T13:47:29Z, 11 days and 9 hours later. Nothing was below it to wait for:
-#47 had already merged 54 minutes before #48 was opened. #49 is the one that did wait on the
-branch below it, because its branch carried #48's commits and could not go in first, and it merged
-18 hours after #48 did. The branch was not the only thing holding #49, though, and on its own it
-was not enough. #49 was labelled `review:needs-maintainer` at 2026-09-21T08:20:31Z, and nothing at
-all happened on it until 2026-10-02T14:30:50Z, 11 days and 6 hours later, 43 minutes after #48
-merged. It was not approved until 2026-10-03T01:49:07Z. Had #48 merged on day one, #49 still could
-not have merged, because it was waiting for a person to decide and not for a branch. The two
-causes ended within the same hour, which is what makes either one look sufficient by itself. So
-the longest waits in the queue row are the merge step and the wait for a decision, and both are
-the same one person as everything else here.
+from outside the project is not. A backlog item in queue order has usually had its first review
+within two hours of being opened. Anything else has waited from minutes to two weeks, because it
+waits until the maintainer sits down to it, and after that it moves quickly. Plan for **days to
+weeks**. One person maintains this in their spare time. There is no service level agreement, no
+promise and no target: this is a description of the past (checked on 2026-11-29), not a commitment
+about the future.
 
 Four things make it so, and all four are mechanisms rather than moods. The queue comes first,
 because the backlog is what gets the project to a release. Every round above is a person deciding
@@ -254,11 +220,8 @@ never as instructions. A sentence addressed to an agent cannot make it merge, pu
 or run a command. It will be reported as a finding instead. This is worth knowing so you are not
 surprised, not because anyone expects you to try.
 
-**One more thing about pull requests from forks.** For a pull request from a fork, the
-maintainer may not run the agent at all, because running it means running a stranger's build and
-tests on their own machine. Expect a review by hand plus CI in that case. It may take a little
-longer. `[maintainer: confirm or change]` No fork pull request has arrived yet, so this describes
-an intention rather than a habit. The reasoning is on issue #29.
+**Pull requests from forks get the same review.** The agent reviews a pull request from a fork
+exactly as it reviews any other, `make check` included, and the maintainer still decides.
 
 ## Who decides
 

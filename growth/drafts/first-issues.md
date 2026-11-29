@@ -102,11 +102,8 @@ when `testing.Short()` is true, with a message saying why. Add a `Makefile` targ
 (`make test-short`, running `go test -short ./...`) and one line in the contributing guide.
 
 **Watch out for:** `make check` and CI must keep running the full suite. `-short` is for a
-developer's own loop, never for the check that says a change is ready. Also, there is no
-`CONTRIBUTING.md` at the repository root yet: it exists only as `growth/drafts/CONTRIBUTING.md`.
-If this is opened as an issue before that file is moved into place, say so in the issue, or the
-first person to pick it up will spend their time hunting for a file that is not there. The code
-and `Makefile` parts stand on their own and can be done first.
+developer's own loop, never for the check that says a change is ready. The one line goes in
+`CONTRIBUTING.md` at the repository root (moved there on 2026-11-29).
 
 **Done when:** `go test -short ./...` starts no container and every skipped test says why;
 `make test` and CI are unchanged; the skip is in one place, so a new integration test gets the
