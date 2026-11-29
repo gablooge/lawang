@@ -159,7 +159,7 @@ func TestHandshakeAnswersBothShapesAndIsNotJSONOnly(t *testing.T) {
 
 	t.Run("text echo in the query", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/ingress/fake?validationToken=abc123", nil)
-		reply, ok := p.Handshake(r, nil)
+		reply, ok := p.Handshake(r, nil, time.Now())
 		if !ok {
 			t.Fatal("a validationToken is a handshake")
 		}
@@ -174,7 +174,7 @@ func TestHandshakeAnswersBothShapesAndIsNotJSONOnly(t *testing.T) {
 	t.Run("json challenge in the body", func(t *testing.T) {
 		body := []byte(`{"type":"handshake","challenge":"xyz"}`)
 		r := httptest.NewRequest(http.MethodPost, "/ingress/fake", nil)
-		reply, ok := p.Handshake(r, body)
+		reply, ok := p.Handshake(r, body, time.Now())
 		if !ok {
 			t.Fatal("a challenge body is a handshake")
 		}
@@ -188,7 +188,7 @@ func TestHandshakeAnswersBothShapesAndIsNotJSONOnly(t *testing.T) {
 
 	t.Run("an ordinary delivery is not a handshake", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/ingress/fake", nil)
-		if _, ok := p.Handshake(r, []byte(delivery())); ok {
+		if _, ok := p.Handshake(r, []byte(delivery()), time.Now()); ok {
 			t.Fatal("an event body must not be taken for a handshake")
 		}
 	})
@@ -220,7 +220,7 @@ func TestHandshakeNeverEchoesWhatItShouldNotEcho(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, "/ingress/fake"+c.query, nil)
-			reply, ok := p.Handshake(r, []byte(c.body))
+			reply, ok := p.Handshake(r, []byte(c.body), time.Now())
 			if !ok {
 				t.Fatal("a malformed challenge is still a handshake, answered with a refusal")
 			}

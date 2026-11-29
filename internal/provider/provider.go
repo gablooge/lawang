@@ -250,7 +250,12 @@ type WebhookSource interface {
 	//
 	// r is the request with its body already read and replaced by http.NoBody: read body, never
 	// r.Body. r is there for the URL and the headers, which is where a challenge often is.
-	Handshake(r *http.Request, body []byte) (Reply, bool)
+	//
+	// receivedAt is the edge's receive time, the same moment it puts on Request.ReceivedAt, so a
+	// challenge that is signed (Slack's, when a signing secret is configured) is judged by the
+	// same clock as a delivery and never by one the provider reads for itself. The zero time
+	// means the caller did not say, and a check with a replay window then refuses.
+	Handshake(r *http.Request, body []byte, receivedAt time.Time) (Reply, bool)
 
 	// DeliveryKeys reads the provider's own identifiers out of a delivery, which are what the
 	// hub looks subscriptions up by. They are untrusted: they say which rows are candidates,

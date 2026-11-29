@@ -111,9 +111,9 @@ type Options struct {
 	PerMinute int
 	// Burst is how many requests may be made back to back. Zero means DefaultBurst.
 	Burst int
-	// Now is the clock the rate limiter and the challenge check read. Nil means time.Now.
-	// Deliveries are judged by provider.Request.ReceivedAt, which is the edge's clock, and never
-	// by this one.
+	// Now is the clock the rate limiter reads. Nil means time.Now. Deliveries and challenges are
+	// judged by the edge's receive time (provider.Request.ReceivedAt, and Handshake's receivedAt),
+	// and never by this one.
 	Now func() time.Time
 }
 
@@ -123,7 +123,6 @@ type Options struct {
 type Provider struct {
 	api           *api
 	signingSecret []byte
-	now           func() time.Time
 }
 
 // New returns a Slack provider. It refuses an Options with no Tokens, and a BaseURL that is not an
@@ -134,16 +133,11 @@ func New(opts Options) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	now := opts.Now
-	if now == nil {
-		now = time.Now
-	}
 	return &Provider{
 		api: a,
 		// A copy, so that a caller who reuses its buffer cannot change what challenges are
 		// checked against.
 		signingSecret: append([]byte(nil), opts.SigningSecret...),
-		now:           now,
 	}, nil
 }
 

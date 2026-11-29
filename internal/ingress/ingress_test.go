@@ -118,7 +118,7 @@ type scripted struct {
 
 func (scripted) Key() string { return "scripted" }
 
-func (s scripted) Handshake(r *http.Request, body []byte) (provider.Reply, bool) {
+func (s scripted) Handshake(r *http.Request, body []byte, _ time.Time) (provider.Reply, bool) {
 	return s.handshake(r, body)
 }
 

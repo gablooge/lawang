@@ -45,7 +45,7 @@ func signedHeaders(secret []byte, at time.Time, body []byte) http.Header {
 func TestHandshakeEchoesTheChallenge(t *testing.T) {
 	p := newProvider(t)
 	body := fixture(t, "webhook_url_verification.json")
-	reply, ok := p.Handshake(challengeRequest(t, nil), body)
+	reply, ok := p.Handshake(challengeRequest(t, nil), body, signedAt)
 	if !ok {
 		t.Fatal("the documented challenge was not taken as a handshake")
 	}
@@ -66,15 +66,17 @@ func TestHandshakeEchoesTheChallenge(t *testing.T) {
 }
 
 // With a signing secret configured, the challenge is checked like a delivery: signed, and inside
-// the replay window by the provider's own clock (a challenge reaches no hub, so it has no
-// Request.ReceivedAt). Anything else is a 400 that echoes nothing.
+// the replay window of the edge's receive time, which Handshake is handed. Anything else is a 400
+// that echoes nothing.
 func TestHandshakeChecksTheSignatureWhenASecretIsSet(t *testing.T) {
 	body := fixture(t, "webhook_url_verification.json")
 	p := newProvider(t, func(o *slack.Options) {
 		o.SigningSecret = testSecret
-		o.Now = func() time.Time { return signedAt }
+		// The provider's own clock is a year away, so a check that read it would refuse every
+		// challenge below: the window is the receive time's, and only the receive time's.
+		o.Now = func() time.Time { return signedAt.AddDate(1, 0, 0) }
 	})
-	reply, ok := p.Handshake(challengeRequest(t, signedHeaders(testSecret, signedAt, body)), body)
+	reply, ok := p.Handshake(challengeRequest(t, signedHeaders(testSecret, signedAt, body)), body, signedAt)
 	if !ok || reply.Status != http.StatusOK || !bytes.Contains(reply.Body, []byte(documentedChallenge)) {
 		t.Fatalf("a signed challenge was not echoed: %v %d %s", ok, reply.Status, reply.Body)
 	}
@@ -87,7 +89,7 @@ func TestHandshakeChecksTheSignatureWhenASecretIsSet(t *testing.T) {
 		"signed over another body":   signedHeaders(testSecret, signedAt, append([]byte(" "), body...)),
 	} {
 		t.Run(name, func(t *testing.T) {
-			reply, ok := p.Handshake(challengeRequest(t, h), body)
+			reply, ok := p.Handshake(challengeRequest(t, h), body, signedAt)
 			if !ok {
 				t.Fatal("a challenge with a bad signature went on down the accept path")
 			}
@@ -100,8 +102,22 @@ func TestHandshakeChecksTheSignatureWhenASecretIsSet(t *testing.T) {
 		})
 	}
 
+	// The window is judged by the receive time: the same signed challenge, received six minutes
+	// after it was signed, is refused, and one received exactly five minutes after is not.
+	signed := challengeRequest(t, signedHeaders(testSecret, signedAt, body))
+	if reply, _ := p.Handshake(signed, body, signedAt.Add(6*time.Minute)); reply.Status != http.StatusBadRequest {
+		t.Fatalf("a challenge received six minutes after it was signed answered %d", reply.Status)
+	}
+	if reply, _ := p.Handshake(signed, body, signedAt.Add(slack.ReplayWindow)); reply.Status != http.StatusOK {
+		t.Fatalf("a challenge received at the edge of the window answered %d", reply.Status)
+	}
+	// No receive time is no window, and a refusal rather than "now".
+	if reply, _ := p.Handshake(signed, body, time.Time{}); reply.Status != http.StatusBadRequest {
+		t.Fatalf("a challenge with no receive time answered %d", reply.Status)
+	}
+
 	// A nil request has no headers, which is unsigned, and is a refusal rather than a panic.
-	if reply, ok := p.Handshake(nil, body); !ok || reply.Status != http.StatusBadRequest {
+	if reply, ok := p.Handshake(nil, body, signedAt); !ok || reply.Status != http.StatusBadRequest {
 		t.Fatalf("a challenge with no request: %v %d", ok, reply.Status)
 	}
 }
@@ -111,14 +127,11 @@ func TestHandshakeChecksTheSignatureWhenASecretIsSet(t *testing.T) {
 func TestHandshakeKeepsItsOwnCopyOfTheSecret(t *testing.T) {
 	body := fixture(t, "webhook_url_verification.json")
 	secret := append([]byte(nil), testSecret...)
-	p := newProvider(t, func(o *slack.Options) {
-		o.SigningSecret = secret
-		o.Now = func() time.Time { return signedAt }
-	})
+	p := newProvider(t, func(o *slack.Options) { o.SigningSecret = secret })
 	for i := range secret {
 		secret[i] = 'x'
 	}
-	if reply, _ := p.Handshake(challengeRequest(t, signedHeaders(testSecret, signedAt, body)), body); reply.Status != http.StatusOK {
+	if reply, _ := p.Handshake(challengeRequest(t, signedHeaders(testSecret, signedAt, body)), body, signedAt); reply.Status != http.StatusOK {
 		t.Fatalf("after the caller reused its buffer the challenge answered %d", reply.Status)
 	}
 }
@@ -140,7 +153,7 @@ func TestHandshakeAnswersOnlyAChallenge(t *testing.T) {
 		"a challenge with a non-ASCII letter": `{"type":"url_verification","challenge":"café"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			reply, ok := p.Handshake(r, []byte(body))
+			reply, ok := p.Handshake(r, []byte(body), signedAt)
 			if strings.Contains(name, "not a string") {
 				// A body the decoder refuses is not a challenge, and goes on down the accept
 				// path, where it is parked as unreadable.
@@ -157,7 +170,7 @@ func TestHandshakeAnswersOnlyAChallenge(t *testing.T) {
 
 	// At the bound, the challenge is echoed: the refusal above is the bound and not something else.
 	atBound := strings.Repeat("a", 256)
-	if reply, ok := p.Handshake(r, []byte(`{"type":"url_verification","challenge":"`+atBound+`"}`)); !ok || reply.Status != http.StatusOK {
+	if reply, ok := p.Handshake(r, []byte(`{"type":"url_verification","challenge":"`+atBound+`"}`), signedAt); !ok || reply.Status != http.StatusOK {
 		t.Fatalf("a challenge of 256 characters: %v %d", ok, reply.Status)
 	}
 
@@ -175,7 +188,7 @@ func TestHandshakeAnswersOnlyAChallenge(t *testing.T) {
 		"the type with a trailing new line": []byte(`{"type":"url_verification\n","challenge":"x"}`),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if reply, ok := p.Handshake(r, body); ok {
+			if reply, ok := p.Handshake(r, body, signedAt); ok {
 				t.Fatalf("answered %d %s for something that is not a challenge", reply.Status, reply.Body)
 			}
 		})
@@ -244,5 +257,49 @@ func TestTheEdgeAnswersTheChallengeAndStampsADelivery(t *testing.T) {
 	// What the hub does with it: the provider verifies it, two minutes after it was signed.
 	if !newProvider(t).Verify(req, testSecret) {
 		t.Fatal("the delivery the edge handed on does not verify")
+	}
+}
+
+// Through the real edge, a signed challenge is judged by the edge's own clock, the one that stamps
+// every delivery, and not by the provider's: architecture 3.1's "never a clock the provider reads
+// for itself" holds for the challenge too.
+func TestTheEdgeJudgesASignedChallengeByItsOwnClock(t *testing.T) {
+	challenge := fixture(t, "webhook_url_verification.json")
+	for _, tc := range []struct {
+		name     string
+		received time.Time
+		want     int
+	}{
+		{"received two minutes after it was signed", signedAt.Add(2 * time.Minute), http.StatusOK},
+		{"received six minutes after it was signed", signedAt.Add(6 * time.Minute), http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newProvider(t, func(o *slack.Options) {
+				o.SigningSecret = testSecret
+				// The provider's clock says the challenge is fresh in both cases. Only the edge's
+				// decides.
+				o.Now = func() time.Time { return signedAt }
+			})
+			reg, err := provider.NewRegistry(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			served, err := ingress.New(reg, &recordingHub{}, ingress.Options{
+				Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Now:    func() time.Time { return tc.received },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest(http.MethodPost, "/ingress/slack", bytes.NewReader(challenge))
+			for k, v := range signedHeaders(testSecret, signedAt, challenge) {
+				r.Header[k] = v
+			}
+			rec := httptest.NewRecorder()
+			served.ServeHTTP(rec, r)
+			if rec.Code != tc.want {
+				t.Fatalf("the edge answered %d, want %d", rec.Code, tc.want)
+			}
+		})
 	}
 }

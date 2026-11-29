@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/gablooge/lawang/internal/provider"
 )
@@ -43,7 +44,8 @@ type challengeReply struct {
 // the word included, goes on down the accept path.
 //
 // When the provider was given a signing secret, the challenge must carry a v0 signature under it,
-// received within ReplayWindow by this provider's clock, or it is answered 400 and not echoed. A
+// received within ReplayWindow of receivedAt, the edge's receive time, or it is answered 400 and
+// not echoed. It is the clock a delivery is judged by, and never one this provider reads. A
 // handshake has no subscription to check against, which is why this is the app's secret from
 // configuration and not a row's. Without one, the challenge is echoed unchecked, which proves
 // only that this endpoint echoes. 401 is not an option for the refusal: the status table keeps it
@@ -52,7 +54,7 @@ type challengeReply struct {
 // The echo is a stranger's text, so it is held to Slack's own alphabet first (letters, digits,
 // '-' and '_'), and the reply is application/json written by encoding/json, never text spliced
 // into a document.
-func (p *Provider) Handshake(r *http.Request, body []byte) (provider.Reply, bool) {
+func (p *Provider) Handshake(r *http.Request, body []byte, receivedAt time.Time) (provider.Reply, bool) {
 	if len(body) > maxChallengeBody || !bytes.Contains(body, challengeMarker) {
 		return provider.Reply{}, false
 	}
@@ -65,7 +67,7 @@ func (p *Provider) Handshake(r *http.Request, body []byte) (provider.Reply, bool
 		if r != nil {
 			h = provider.NewHeader(r.Header)
 		}
-		if !verifyV0(h, body, p.now(), p.signingSecret) {
+		if !verifyV0(h, body, receivedAt, p.signingSecret) {
 			return refusedChallenge(), true
 		}
 	}

@@ -173,7 +173,7 @@ func (p *Provider) Verify(r provider.Request, secret []byte) bool {
 // Handshake answers the two challenge shapes this double knows, and reports whether it did.
 //
 // It reads body, never r.Body, which the edge has already replaced with http.NoBody.
-func (p *Provider) Handshake(r *http.Request, body []byte) (provider.Reply, bool) {
+func (p *Provider) Handshake(r *http.Request, body []byte, _ time.Time) (provider.Reply, bool) {
 	if q := r.URL.Query(); q.Has(ValidationTokenParam) {
 		tokens := q[ValidationTokenParam]
 		if len(tokens) != 1 || !printableASCII(tokens[0]) || len(tokens[0]) > maxChallenge || tokens[0] == "" {

@@ -700,10 +700,11 @@ func (h *edge) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// The handshake runs before anything is resolved or verified, because a challenge arrives
 	// when no subscription exists yet. The provider is handed the request with its body already
-	// consumed, so it cannot read a second, different copy of it.
+	// consumed, so it cannot read a second, different copy of it, and the receive time, so that a
+	// signed challenge is judged by the edge's clock like every delivery.
 	handshakeReq := *r
 	handshakeReq.Body = http.NoBody
-	if reply, handled := source.Handshake(&handshakeReq, body); handled {
+	if reply, handled := source.Handshake(&handshakeReq, body, receivedAt); handled {
 		h.writeReply(w, entry.Key(), reply)
 		return
 	}
