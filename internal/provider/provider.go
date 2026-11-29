@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/gablooge/lawang/internal/record"
 	"github.com/gablooge/lawang/internal/tenancy"
@@ -443,6 +444,18 @@ type Request struct {
 	// here, because the edge builds one Request and has no candidate loop to copy in, and any
 	// other caller of Verify has to copy for itself.
 	Body []byte
+
+	// ReceivedAt is when this deployment finished reading the delivery, by the edge's own clock.
+	// A scheme with a replay window (Slack v0, HubSpot v3) compares its signed timestamp header
+	// against it and refuses a delivery outside the window.
+	//
+	// It is the receiver's clock and never a value from the delivery, and it is a field rather
+	// than a time.Now inside Verify so that the window can be tested at its edges: a check that
+	// read the clock itself could only be tested by faking time for the whole process, and the
+	// "just inside" and "just outside" cases would never get a test. The zero time means the
+	// caller did not say, and a scheme with a window then returns false rather than assume one
+	// (fail closed). A scheme without a window ignores it.
+	ReceivedAt time.Time
 }
 
 // Header is the header fields of one delivery, as a provider sees them: readable, and with no way

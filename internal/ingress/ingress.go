@@ -304,6 +304,10 @@ type Options struct {
 	// Routes are the other routes the server answers. They are served behind the same path
 	// guard as the webhook endpoint, which is the reason they are given here: see New.
 	Routes []Route
+	// Now is the edge's clock, which stamps provider.Request.ReceivedAt once the body has been
+	// read. Nil means time.Now. A test sets it to put a delivery at the edge of a provider's
+	// replay window.
+	Now func() time.Time
 }
 
 // edge serves the webhook route. It is unexported, and so is its ServeHTTP, so that nothing
@@ -315,6 +319,7 @@ type edge struct {
 	acceptTimeout time.Duration
 	log           *slog.Logger
 	publicBaseURL string
+	now           func() time.Time
 }
 
 // New returns the handler the server serves, or says what is missing. A nil registry or a nil hub
@@ -383,6 +388,10 @@ func New(reg *provider.Registry, hub Hub, opts Options) (http.Handler, error) {
 		acceptTimeout: opts.AcceptTimeout,
 		log:           opts.Logger,
 		publicBaseURL: base,
+		now:           opts.Now,
+	}
+	if h.now == nil {
+		h.now = time.Now
 	}
 	if h.maxBody == 0 {
 		h.maxBody = DefaultMaxBody
@@ -683,6 +692,11 @@ func (h *edge) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The moment the delivery is whole, by this deployment's clock and never by anything the
+	// sender wrote. It is taken after the body and not when the handler starts, so that a sender
+	// who trickles a captured body in slowly is judged by when it finished: the stricter of the
+	// two readings of a replay window.
+	receivedAt := h.now()
 
 	// The handshake runs before anything is resolved or verified, because a challenge arrives
 	// when no subscription exists yet. The provider is handed the request with its body already
@@ -697,10 +711,11 @@ func (h *edge) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), h.acceptTimeout)
 	defer cancel()
 	verdict, err := h.hub.Accept(ctx, entry, provider.Request{
-		Method: r.Method,
-		URL:    h.publicURL(r),
-		Header: provider.NewHeader(r.Header),
-		Body:   body,
+		Method:     r.Method,
+		URL:        h.publicURL(r),
+		Header:     provider.NewHeader(r.Header),
+		Body:       body,
+		ReceivedAt: receivedAt,
 	})
 	switch {
 	case err != nil && r.Context().Err() != nil:
