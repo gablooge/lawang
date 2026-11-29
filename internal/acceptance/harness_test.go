@@ -203,8 +203,9 @@ func (f *fakeClickUp) seen() (int, []string) {
 // delivery that crossed into one of them would be refused by the FACTORY, and the clause would see
 // an empty sink, which is exactly what it sees when nothing crossed at all: the one failure it
 // exists to catch would be hidden behind a halt. Answering for everybody is what makes a
-// wrong-tenant delivery land somewhere an assertion can see it. The fail-closed path is B14's,
-// where the per-tenant sink configuration arrives and can be refused on its own terms.
+// wrong-tenant delivery land somewhere an assertion can see it. The fail-closed path is
+// internal/tenantsink's (B27), which refuses a tenant with no sink of its own, and the compose
+// suite runs against it.
 type sinks struct {
 	t     testing.TB
 	inner *sink.Stub

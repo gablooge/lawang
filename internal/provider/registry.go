@@ -16,6 +16,17 @@ var ErrBadKey = errors.New("provider: not a provider key")
 // ErrDuplicateKey reports two providers registered under one key.
 var ErrDuplicateKey = errors.New("provider: key registered twice")
 
+// ErrReservedKey reports a provider whose key is one this program keeps for something that is not
+// a provider. It names the key, which is a constant of this program.
+var ErrReservedKey = errors.New("provider: the key is reserved")
+
+// SinkKey is the vault key a tenant's sink configuration is stored under (internal/tenantsink,
+// ADR 18). The vault holds one entry per tenant and provider key, so a provider registered as
+// "sink" would read and overwrite that entry as if it were its own credential, and deleting its
+// connection would revoke the tenant's sink. NewRegistry refuses it as a provider key for that
+// reason, and it is here, beside the registry, so that the rule and the key cannot drift apart.
+const SinkKey = "sink"
+
 // ErrNilProvider reports a nil in the list handed to NewRegistry.
 var ErrNilProvider = errors.New("provider: nil provider")
 
@@ -74,8 +85,8 @@ func (e Entry) WebhookSource() (WebhookSource, bool) {
 }
 
 // NewRegistry validates every provider and returns the registry, or the first thing wrong with
-// the list. It refuses a nil provider, a key that record.ValidProviderKey refuses, a key
-// registered twice, and a provider that declares no version order (ErrNoVersionOrder).
+// the list. It refuses a nil provider, a key that record.ValidProviderKey refuses, the reserved
+// SinkKey, a key registered twice, and a provider that declares no version order (ErrNoVersionOrder).
 //
 // The key grammar is not written down here. It is ADR 3's, and record.ValidProviderKey owns it,
 // because the same string is the first segment of every scope id and of every external id: a
@@ -96,6 +107,9 @@ func NewRegistry(providers ...Provider) (*Registry, error) {
 			// The key is a program constant, so quoting it points at the bug. %q also keeps a
 			// stray control character out of the log as an escape.
 			return nil, fmt.Errorf("%w: %q", ErrBadKey, key)
+		}
+		if key == SinkKey {
+			return nil, fmt.Errorf("%w: %q is where a tenant's sink configuration is kept", ErrReservedKey, key)
 		}
 		if _, dup := r.byKey[key]; dup {
 			return nil, fmt.Errorf("%w: %q", ErrDuplicateKey, key)

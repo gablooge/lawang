@@ -66,6 +66,12 @@ type Config struct {
 	// InsecureProviderAPIs is LAWANG_INSECURE_PROVIDER_APIS: whether a provider API URL may be
 	// plain http. It is false unless it is asked for by name, in every environment.
 	InsecureProviderAPIs bool
+
+	// InsecureSinks is LAWANG_INSECURE_SINKS: whether a tenant's sink endpoint may be plain http.
+	// The operator API refuses to store such an endpoint without it, and the worker refuses to
+	// build a sink from one (internal/tenantsink, ADR 18). It is false unless it is asked for by
+	// name, in every environment.
+	InsecureSinks bool
 }
 
 // DefaultClickUpAPIURL is ClickUp's own API.
@@ -164,6 +170,16 @@ func Variables() []Variable {
 			Default: "false",
 		},
 		{
+			Name: "LAWANG_INSECURE_SINKS",
+			Doc: "Allows a tenant's sink endpoint (PUT /v1/sink) to be plain http, which sends every " +
+				"record and the tenant's sink token unencrypted. For a test stack whose sink has no " +
+				"certificate, and for nothing else. While it is false, serve refuses to store such an " +
+				"endpoint and the worker refuses to deliver to one; while it is true, both log a " +
+				"warning at start.",
+			Values:  slices.Clone(insecureValues),
+			Default: "false",
+		},
+		{
 			Name:    "LAWANG_LOG_LEVEL",
 			Doc:     "The lowest level that is logged. Case does not matter.",
 			Values:  slices.Clone(logLevelValues),
@@ -201,6 +217,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Any("vault_key", c.VaultKey),
 		slog.String("clickup_api_url", c.ClickUpAPIURL),
 		slog.Bool("insecure_provider_apis", c.InsecureProviderAPIs),
+		slog.Bool("insecure_sinks", c.InsecureSinks),
 	)
 }
 
@@ -305,6 +322,14 @@ func Load(getenv func(string) string) (Config, error) {
 		} else {
 			cfg.ClickUpAPIURL = origin
 		}
+	}
+
+	switch v := getenv("LAWANG_INSECURE_SINKS"); v {
+	case "", "false":
+	case "true":
+		cfg.InsecureSinks = true
+	default:
+		errs = append(errs, notOneOf("LAWANG_INSECURE_SINKS", insecureValues))
 	}
 
 	if v := strings.ToLower(getenv("LAWANG_LOG_LEVEL")); v != "" {

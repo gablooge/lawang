@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X github.com/gablooge/lawang/internal/appversion.Version=$(VER
 SQLC := docker run --rm -v "$(CURDIR)":/src -w /src sqlc/sqlc:1.31.1
 
 .PHONY: check build test vet lint tidy sqlc sqlc-check tunnel acceptance-live \
-	image compose-env compose-up compose-down compose-smoke
+	image compose-env compose-up compose-down compose-smoke compose-acceptance
 
 # What CI runs. An item in docs/backlog.md is not done until this is green.
 #
@@ -58,6 +58,13 @@ compose-down:
 # stack compose-up runs. Like the live checks it is not part of check: it builds an image.
 compose-smoke:
 	sh deploy/compose/smoke.sh $(VERSION)
+
+# The M1 acceptance suite against a throwaway copy of the stack, the same way: its own project,
+# ports and secrets, removed again afterwards. It sets up one tenant with "lawang operator issue",
+# "lawang sink" and "lawang connect" inside the stack, then runs internal/acceptance's compose
+# suite (build tag compose) in a Go container on the stack's network. Docker is all it needs.
+compose-acceptance:
+	sh deploy/compose/acceptance.sh $(VERSION)
 
 # Regenerate the typed queries after changing a migration or a queries.sql file.
 sqlc:

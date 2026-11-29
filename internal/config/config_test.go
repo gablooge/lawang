@@ -125,6 +125,7 @@ func TestLoadErrorsNeverEchoAnyValue(t *testing.T) {
 		"LAWANG_VAULT_KEY",
 		"LAWANG_CLICKUP_API_URL",
 		"LAWANG_INSECURE_PROVIDER_APIS",
+		"LAWANG_INSECURE_SINKS",
 	}
 
 	for _, name := range validated {
@@ -408,6 +409,9 @@ func TestVariablesStateTheDefaultsLoadApplies(t *testing.T) {
 	if got := doc["LAWANG_INSECURE_PROVIDER_APIS"]; got != "false" || prod.InsecureProviderAPIs || dev.InsecureProviderAPIs {
 		t.Errorf("LAWANG_INSECURE_PROVIDER_APIS: documented default %q, want false in every environment", got)
 	}
+	if got := doc["LAWANG_INSECURE_SINKS"]; got != "false" || prod.InsecureSinks || dev.InsecureSinks {
+		t.Errorf("LAWANG_INSECURE_SINKS: documented default %q, want false in every environment", got)
+	}
 	if got := doc["LAWANG_DATABASE_URL"]; !strings.Contains(got, "required in production") {
 		t.Errorf("LAWANG_DATABASE_URL: the documented default %q does not say production has none", got)
 	}
@@ -476,7 +480,7 @@ func TestVariablesStateTheValuesLoadAccepts(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"LAWANG_ENV", "LAWANG_LOG_LEVEL", "LAWANG_LOG_FORMAT", "LAWANG_INSECURE_PROVIDER_APIS"} {
+	for _, name := range []string{"LAWANG_ENV", "LAWANG_LOG_LEVEL", "LAWANG_LOG_FORMAT", "LAWANG_INSECURE_PROVIDER_APIS", "LAWANG_INSECURE_SINKS"} {
 		if !enumerated[name] {
 			t.Errorf("%s is an enumeration in Load, but Variables does not list its values", name)
 		}
@@ -806,5 +810,38 @@ func TestTheClickUpAPIURLIsAnOriginAndHTTPSUnlessAskedOtherwise(t *testing.T) {
 	}
 	if _, err := load(map[string]string{"LAWANG_CLICKUP_API_URL": "http://fake-clickup:8080", "LAWANG_INSECURE_PROVIDER_APIS": "false"}); err == nil {
 		t.Error("http was accepted with the switch set to false")
+	}
+}
+
+// TestTheInsecureSinkSwitchIsItsOwn. It is read on its own, so that relaxing the provider APIs for
+// a test stack does not also let sink endpoints go plain, and the other way round.
+func TestTheInsecureSinkSwitchIsItsOwn(t *testing.T) {
+	t.Parallel()
+	load := func(extra map[string]string) (Config, error) {
+		m := map[string]string{"LAWANG_DATABASE_URL": "postgres://app@db/lawang", "LAWANG_VAULT_KEY": testVaultKey}
+		maps.Copy(m, extra)
+		return Load(env(m))
+	}
+	for _, tc := range []struct {
+		env            map[string]string
+		sinks, provAPI bool
+	}{
+		{map[string]string{}, false, false},
+		{map[string]string{"LAWANG_INSECURE_SINKS": "true"}, true, false},
+		{map[string]string{"LAWANG_INSECURE_SINKS": "false"}, false, false},
+		{map[string]string{"LAWANG_INSECURE_PROVIDER_APIS": "true"}, false, true},
+	} {
+		cfg, err := load(tc.env)
+		if err != nil {
+			t.Fatalf("%v: %v", tc.env, err)
+		}
+		if cfg.InsecureSinks != tc.sinks || cfg.InsecureProviderAPIs != tc.provAPI {
+			t.Errorf("%v: InsecureSinks %v, InsecureProviderAPIs %v, want %v and %v",
+				tc.env, cfg.InsecureSinks, cfg.InsecureProviderAPIs, tc.sinks, tc.provAPI)
+		}
+	}
+	if _, err := load(map[string]string{"LAWANG_INSECURE_SINKS": "yes"}); err == nil ||
+		!strings.Contains(err.Error(), "LAWANG_INSECURE_SINKS") {
+		t.Errorf("an unlisted value: err = %v, want a refusal naming the variable", err)
 	}
 }

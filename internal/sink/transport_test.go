@@ -1,9 +1,14 @@
 package sink_test
 
 import (
+	"context"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/gablooge/lawang/internal/record"
 	"github.com/gablooge/lawang/internal/sink"
 )
 
@@ -44,5 +49,46 @@ func TestEachSinkHasItsOwnConnectionPool(t *testing.T) {
 	// And the rest of the default is still there, so a deployment behind a proxy keeps working.
 	if tr.Proxy == nil {
 		t.Error("the cloned transport has no Proxy, so HTTPS_PROXY would be ignored")
+	}
+}
+
+// TestCloseIdleConnectionsClosesTheSinksOwnConnections. A factory that replaces a tenant's sink
+// calls it on the one it drops (internal/worker, Sinks), so it must close the connection the
+// dropped sink kept alive to its receiver, and leave the sink usable for a delivery in flight.
+func TestCloseIdleConnectionsClosesTheSinksOwnConnections(t *testing.T) {
+	t.Parallel()
+	closed := make(chan struct{}, 1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateClosed {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	s := newHTTP(t, sink.HTTPConfig{Endpoint: srv.URL})
+	if _, err := s.Deliver(context.Background(), tenantA, []record.Record{rec(t, tenantA)}); err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	select {
+	case <-closed:
+		t.Fatal("the connection closed before CloseIdleConnections, so this test cannot tell it closed one")
+	case <-time.After(100 * time.Millisecond):
+	}
+	s.CloseIdleConnections()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the receiver never saw the idle connection close")
+	}
+	// Still usable afterwards.
+	if _, err := s.Deliver(context.Background(), tenantA, []record.Record{rec(t, tenantA)}); err != nil {
+		t.Fatalf("Deliver after CloseIdleConnections: %v", err)
 	}
 }
