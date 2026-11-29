@@ -12,6 +12,7 @@ import (
 	"github.com/gablooge/lawang/internal/provider"
 	"github.com/gablooge/lawang/internal/tenancy"
 	"github.com/gablooge/lawang/internal/tenantsink"
+	"github.com/gablooge/lawang/internal/vault"
 )
 
 // The markers of these tests: a receiver's key in the endpoint's query and the sink token. No
@@ -194,6 +195,32 @@ func TestPutSinkRefusesWhatCannotBeASink(t *testing.T) {
 	// The control: the same plain http endpoint with the switch on is stored.
 	e.want(e.doOn(e.insecureSinkHandler(), tok, http.MethodPut, "/v1/sink",
 		operator.SinkRequest{Endpoint: "http://stub-sink:8080/records", Token: "t"}), http.StatusOK, "plain http with the switch")
+}
+
+// TestASinkEntryThatIsNotASinksIsAConflict. PUT never stores one, so an entry under the sink's
+// key without an endpoint was written by something else: the request is fine and the stored state
+// is not, which is a 409 naming no value, and putting the sink again replaces it.
+func TestASinkEntryThatIsNotASinksIsAConflict(t *testing.T) {
+	e := setup(t)
+	tok := e.issue(tenantA)
+	c, err := vault.NewCredential(map[string]string{tenantsink.FieldToken: sinkTokenMarker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.v.Store(e.ctx, tenantA, provider.SinkKey, c); err != nil {
+		t.Fatal(err)
+	}
+	r := e.do(tok, http.MethodGet, "/v1/sink", nil)
+	e.want(r, http.StatusConflict, "GET a stored entry that is not a sink's")
+	if got := r.errorText(t); got != operator.ErrStoredSinkInvalid.Error() {
+		t.Errorf("the conflict says %q, want %q", got, operator.ErrStoredSinkInvalid)
+	}
+	if strings.Contains(string(r.body), sinkTokenMarker) {
+		t.Errorf("the conflict repeats the stored token: %s", r.body)
+	}
+	e.want(e.do(tok, http.MethodPut, "/v1/sink", operator.SinkRequest{Endpoint: "https://r.example.test", Token: "t"}),
+		http.StatusOK, "PUT over it")
+	e.want(e.do(tok, http.MethodGet, "/v1/sink", nil), http.StatusOK, "GET after the PUT")
 }
 
 // TestPutSinkAnswers503WhenTheVaultDoesNot. An unreachable vault is waited out, not fixed by the

@@ -15,6 +15,11 @@ import (
 // ErrNoSink reports a tenant with no sink configured.
 var ErrNoSink = errors.New("api: no sink is configured for this tenant")
 
+// ErrStoredSinkInvalid reports a tenant whose stored entry under the sink's key is not a sink's
+// configuration. The request is fine and the stored state is not, so it is a 409, like the other
+// stored state that needs a person to look at it; putting a sink again replaces the entry.
+var ErrStoredSinkInvalid = errors.New("api: what is stored as this tenant's sink is not a sink's configuration; put the sink again")
+
 // SinkRequest is the body of PUT /v1/sink: the endpoint records are posted to and the bearer token
 // that establishes the tenant there (architecture section 4). Both are secret material on their
 // way into the vault, decoded from a request and never encoded into a response or a log line.
@@ -54,6 +59,11 @@ func (a *API) getSink(ctx context.Context, t tenancy.ID, _ *http.Request) (int, 
 	}
 	if err != nil {
 		return 0, nil, fmt.Errorf("api: read the sink: %w", err)
+	}
+	if _, err := tenantsink.Origin(c); err != nil {
+		// Not the caller's mistake: the entry was written by something other than PUT, which
+		// checks what it stores.
+		return 0, nil, ErrStoredSinkInvalid
 	}
 	return a.sinkBody(c)
 }

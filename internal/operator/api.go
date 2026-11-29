@@ -184,7 +184,8 @@ func (a *API) fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, errBadRequest), errors.Is(err, vault.ErrInvalidCredential), errors.Is(err, provider.ErrBadCredential),
 		errors.Is(err, tenantsink.ErrInvalid):
 		status, msg = http.StatusBadRequest, err.Error()
-	case errors.Is(err, hub.ErrInvalidSubscription), errors.Is(err, hub.ErrSubscriptionConflict):
+	case errors.Is(err, hub.ErrInvalidSubscription), errors.Is(err, hub.ErrSubscriptionConflict),
+		errors.Is(err, ErrStoredSinkInvalid):
 		// What the provider issued cannot be stored next to what this tenant already has. It is
 		// not a retry and not an outage; it is a registration somebody has to look at.
 		status, msg = http.StatusConflict, err.Error()

@@ -39,7 +39,7 @@ its credential, and deleting its connection would revoke the sink.
 | Method and path | What it does |
 |---|---|
 | `PUT /v1/sink` `{"endpoint": ..., "token": ...}` | checks both, stores them, 200 with `{"kind":"http","origin":...}`; a second PUT replaces the sink |
-| `GET /v1/sink` | 200 with the kind and the endpoint's origin (scheme and host), or 404 |
+| `GET /v1/sink` | 200 with the kind and the endpoint's origin (scheme and host), 404, or 409 when what is stored under the key is not a sink's |
 | `DELETE /v1/sink` | revokes the entry, 200, or 404 |
 
 The three operations are in the API's spec, `docs/api/openapi.yaml`, with walkthrough steps in
@@ -68,15 +68,18 @@ only when the tenant has none or its endpoint or token changed, as `worker.Sinks
 `CloseIdleConnections` on the sink it replaces (added to `sink.HTTP` for this). A tenant's sink
 hands out that tenant's token only: asked for another tenant's it refuses, so a sink given the wrong
 tenant's records sends nothing. **A tenant whose entry is gone or no longer a sink's has its sink
-dropped at once**, its idle connections closed (added in the round 1 review of #85), so nothing of a
-receiver an operator removed, its token included, stays in the worker. A vault that did not
-answer is not a removal and leaves the sink in place.
+dropped by the read that finds it so**, its idle connections closed (added in the round 1 review
+of #85). A vault that did not answer is not a removal and leaves the sink in place.
 
 The read is outside the lock, so one tenant's slow read never holds up another's delivery. That
 leaves an accepted race: a goroutine that read the entry just before a change can take the lock
 after one that read it just after, rebuild the previous sink and close the new one's connections.
 The next read builds the new one again; the cost is a rebuild and at most one delivery with the
 previous endpoint and token, which a delivery in flight at the moment of the change has anyway.
+The race covers a removal as well: a goroutine that read the entry before a DELETE can rebuild
+the removed sink once after it was dropped and make its one delivery, and that sink and its token
+then stay in the worker's memory until the tenant's next delivery attempt, which drops them again
+without delivering.
 
 A tenant with no entry is `ErrNotConfigured` and an entry that is not a sink's is `ErrInvalid`;
 both halt the row, as architecture section 11 says of "no sink can be built for the tenant", and

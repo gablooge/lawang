@@ -282,7 +282,7 @@ Every error is `{"error": "..."}`. What each status asks of you:
 | 400 | The body, or the credential, is wrong: not exactly one JSON object with the fields the endpoint takes, an empty field, whitespace at either end of a value, or a token the provider refused | Fix the request; the message names the field, never the value |
 | 401 | No operator credential, or one that is malformed, revoked or unknown | Issue a credential and send it in one `Authorization: Bearer` header |
 | 404 | A provider this deployment does not serve, a connection or a sink the tenant does not have, or a path that is no endpoint (`/v1` itself and any method a path does not take included) | Check the provider key and the path |
-| 409 | What the provider issued does not fit what the tenant already has | Look at the tenant's subscriptions; repeating does not help |
+| 409 | What the provider issued does not fit what the tenant already has, or what is stored as the tenant's sink is not a sink's configuration | Look at the tenant's subscriptions, or put the sink again; repeating does not help |
 | 500 | Something unexpected; the cause is in `serve`'s log | Read the log |
 | 502 | The provider's API did not complete the call; the cause is in `serve`'s log | Repeat later |
 | 503 | The deployment cannot register webhooks (`LAWANG_PUBLIC_BASE_URL` unset), the request ran out of time (25 seconds by default), or the vault did not answer | Fix the configuration, or repeat |

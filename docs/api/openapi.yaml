@@ -333,7 +333,9 @@ paths:
       description: |
         The kind and the endpoint's origin, and nothing else: the path and the query of the endpoint,
         where a receiver may carry a key, and the token stay sealed in the vault. 404 when the
-        tenant has no sink. 400 when what is stored is not a sink's configuration; put one again.
+        tenant has no sink. 409 when what is stored under the sink's key is not a sink's
+        configuration (PUT never stores one, so something else wrote it): the request is fine and
+        the stored state is not; putting the sink again replaces it.
       responses:
         '200':
           description: The tenant's sink.
@@ -344,12 +346,12 @@ paths:
               example:
                 kind: http
                 origin: https://receiver.example.com
-        '400':
-          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -480,8 +482,9 @@ components:
             error: 'api: no connection to this provider'
     Conflict:
       description: |
-        What the provider issued does not fit what the tenant already has. Not a retry and not an
-        outage: a registration somebody has to look at.
+        What the provider issued does not fit what the tenant already has, or what is stored as the
+        tenant's sink is not a sink's configuration. Not a retry and not an outage: stored state
+        somebody has to look at.
       content:
         application/json:
           schema:

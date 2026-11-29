@@ -130,16 +130,21 @@ type Options struct {
 // What it does not do on every call is build a sink: worker.Sinks says why a sink is kept per
 // tenant (each owns a connection pool), so one is built only when the tenant has none yet or its
 // endpoint or token changed, and the one it replaces has its idle connections closed. A tenant
-// whose entry is gone or no longer a sink's has its sink dropped at once, connections closed, so
-// nothing of a removed receiver, its token included, outlives the read that found it removed.
+// whose entry is gone or no longer a sink's has its sink dropped by the read that finds it so,
+// connections closed, within the race below.
 //
 // The read is outside the lock, so that one tenant's slow vault read never holds up another
 // tenant's delivery. That leaves one race, which is accepted: a goroutine that read the entry just
 // before an operator changed it can take the lock after one that read it just after, rebuild the
 // previous sink and close the new one's idle connections. The next read builds the new one again.
 // The cost is a rebuild and at most one delivery with the previous endpoint and token right after
-// a change, which a delivery already in flight at the moment of the change has anyway. So the map
-// is the latest sink built, not the latest configuration stored; the vault is that.
+// a change, which a delivery already in flight at the moment of the change has anyway. A removal
+// is a change too: a goroutine that read the entry before a DELETE can rebuild the removed sink
+// after the read that dropped it, and make its one delivery. That sink, and its token, then stay
+// in the map until the tenant's next call, which for a tenant without a sink may be a long time;
+// that next call finds the entry gone and drops it again, and no delivery is made with it in
+// between. So the map is the latest sink built, not the latest configuration stored; the vault is
+// that.
 type Sinks struct {
 	vault    vault.Vault
 	insecure bool
