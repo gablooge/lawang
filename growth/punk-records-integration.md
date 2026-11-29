@@ -315,7 +315,7 @@ entity, so it knows which files to remove.
   from every store. With publishing without history (P2) it is gone from `HEAD` at the next publish,
   which is what ADR 4 asks ("removes or hides every stored version") of the receiver's own stores.
   Copies that subscribers fetched before the delete follow the weaker promise of section 2: old
-  objects stay on disk until garbage collection, a person who stopped syncing keeps the file, and
+  objects stay on disk until garbage collection, if it ever runs, a person who stopped syncing keeps the file, and
   what an agent saved elsewhere stays. A receiver that kept git history could not honour a delete,
   and then it must refuse every tombstone with a `rejected` entry so that each one becomes a visible
   dead letter.
