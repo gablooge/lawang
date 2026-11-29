@@ -83,6 +83,7 @@ sequenceDiagram
   E->>E: registered provider? 404 if not, before anything is read
   E->>E: capture the raw body under the size cap
   E->>E: handshake? answer and stop
+  E->>E: an event the provider never stores? then nothing below is written, and it is a 200
   E->>DB: candidate subscriptions for the delivery keys (resolver role)
   E->>E: verify signature over the EXACT raw bytes, per candidate
   alt no candidate verifies
@@ -103,7 +104,7 @@ The full table, which `internal/ingress` implements:
 | Status | When |
 |---|---|
 | 202 | stored |
-| 200 | a re-send of something already stored, a delivery nobody owns, or poison that was parked |
+| 200 | a re-send of something already stored, a delivery nobody owns, poison that was parked, or an event the provider never stores (`provider.Ignorer`), which is written nowhere |
 | 401 | **only** a signature that did not verify |
 | 404 | no such provider, or a path that is not already canonical, answered before anything is read or stored |
 | 413 | the body is over the cap |
@@ -182,6 +183,18 @@ that and nothing else: never a header, never a clock the provider reads for itse
 lets a test put a delivery one second inside and one second outside the window. It is read after
 the body and not when the handler starts, so a sender that trickles a captured body in is judged
 by when it finished. A `Request` with no receive time is a refusal for a scheme that needs one.
+The handshake is handed the same moment (`Handshake`'s `receivedAt`), so a signed challenge
+(Slack's, when a signing secret is configured) is judged by this clock too.
+
+**An event the provider never stores is written nowhere.** Some providers send an event a
+deployment cannot opt out of and must not keep: Slack sends `message_deleted` for every deletion,
+with the deleted text in the body. A provider that implements `provider.Ignorer` names such an
+event, and the hub asks before it writes anything: the delivery is answered 200 and reaches neither
+the outbox nor the parked rows, whatever the hub found out about its owner, because an unowned or
+ambiguous delivery would otherwise be parked with its body. Verification still runs where there is
+a candidate, so a forged one is still a 401. Each is counted in one log line that names the
+provider, the event and what was known about the owner, and nothing of the body. An event a
+provider merely does not understand is not ignored: it is stored and dead-letters in the worker.
 
 **The URL a signature covers comes from configuration.** A provider that signs the request URL
 (HubSpot v3 signs the method, the full request URI, the body and a timestamp) signed the **public**
@@ -294,7 +307,12 @@ and it costs parallelism: one subscription's deliveries drain one at a time (ADR
    its scope from the same inputs, through the same function, as the hydrated one would, or one
    version of one entity gets two ids; where the body does not carry what the scope is made of the
    change cannot be degraded at all, and waits for hydration
-   ([ADR 4](adr/0004-record-format-v1.md) decision 7).
+   ([ADR 4](adr/0004-record-format-v1.md) decision 7). **A hydration refused by a rate limit is
+   never degraded**: the provider's error wraps `provider.ErrRateLimited`, and the delivery walks
+   the retry ladder instead. A degraded record carries the hydrated record's id and version without
+   what only hydration adds (an author's name), and the ledger skips an id it already holds, so
+   degrading a merely busy API would lose that for the version for good
+   ([ADR 18](adr/0018-slack-provider.md) decision 9).
 5. Normalize, drop automation noise, compute the record id, check the record against the claimed
    row's tenant (`record.SealedFor`), skip ids already in the ledger, link the supersede chain
    forward only, mask PII.
@@ -867,7 +885,7 @@ type Provider interface {
 
 // Optional capabilities.
 type WebhookSource interface {
-	Handshake(r *http.Request, body []byte) (Reply, bool)          // challenge echoes
+	Handshake(r *http.Request, body []byte, receivedAt time.Time) (Reply, bool) // challenge echoes
 	DeliveryKeys(body []byte, h Header) (DeliveryKeys, error)      // what resolves the owner
 	Verify(r Request, secret []byte) bool                          // never errors, never panics
 	Parse(body []byte) ([]Change, error)
@@ -892,6 +910,13 @@ type Request struct {
 // Set or Del change what the candidates after it see: an intermittent signature failure on the
 // second candidate only. Get and Values read; Values returns a copy; nothing writes.
 type Header struct{ /* wraps the request's own map, copies nothing */ }
+// Ignorer names an event the provider never stores (Slack's message_deleted, whose body carries
+// the deleted text). The hub asks first, and such a delivery is answered 200 and written nowhere.
+type Ignorer interface {
+	WebhookSource
+	Ignored(body []byte) (event string, ok bool) // event is a constant, never text from the body
+}
+
 // URLSigner marks a scheme whose signature covers Request.URL (HubSpot v3). A deployment that
 // registers one and configures no public base URL can accept none of its deliveries, so the hub
 // refuses to start rather than answer 401 to every one of them.
@@ -1038,9 +1063,14 @@ the channel is all a Slack scope is made of. `Handshake` answers the Events API'
 `url_verification` challenge with the challenge echoed in JSON, checked against the app's signing
 secret when one is configured (`slack.Options.SigningSecret`) and answered unchecked when none is;
 `Verify` is Slack's v0 scheme, `v0:{timestamp}:{body}` under HMAC-SHA256, refused outside five
-minutes of `ReceivedAt` in either direction. A delivery is looked up by its workspace (`team_id`)
-alone, and a subscription row records the workspace and no registration id, because one app and
-one signing secret serve every workspace it is installed in. **Every conversation's scope is
+minutes of `ReceivedAt` in either direction. **A deployment serves exactly one Slack app**, so
+there is one signing secret. A delivery is looked up by its workspace (`team_id`) alone, and a
+subscription row records the workspace and no registration id, because the one app serves every
+workspace it is installed in; two tenants on one workspace are refused at registration (B19, which
+proves the team id from Slack itself) and, until then, parked as ambiguous. `message_deleted` is a
+`provider.Ignorer` event and is never stored. Hydration is paced per workspace by
+`internal/provider/ratelimit`, the bucket ClickUp uses too, because Slack's limits are per
+workspace, and a rate-limited hydration is retried, never degraded. **Every conversation's scope is
 `slack:channel:{conversation id}`, a direct message's included**: a DM is decided on its own id,
 whose members are its participants, and nothing else marks it, so there is no flag for a sink to
 read. A message's text has Slack's `<...>` link and mention markup unwrapped before masking reads
@@ -1255,6 +1285,7 @@ internal/
   sink/               Sink interface and implementations
   provider/           Provider interfaces and the registry
     fake/             a strict test double of a webhook provider, imported by tests only
+    ratelimit/        the token bucket every provider's API client paces itself with
     clickup/  slack/  teams/  outlook/  hubspot/
 migrations/           SQL, embedded into the binary; bootstrap/ is the one-time admin script
 deploy/compose/       the compose stack's Postgres init hook, fake ClickUp API, env generator
@@ -1348,6 +1379,8 @@ Each of these came from a real defect or a near miss in the Python predecessor.
 | A delivery the provider cannot read its own keys out of, or whose keys are ones no lookup can use (longer than the column, or unstorable text) | unattributable | parked as `unattributable: unreadable delivery`, answered 2xx: there is no signature claim to reject, so it is never a 401. This reason alone keeps a note of the delivery's length and id in place of the body, because no sweep can ever re-resolve it and anyone can send one |
 | A provider's `Verify` panics | unattributable | parked, answered 2xx: no candidate's answer can settle the owner, and the connection is not dropped |
 | A resolved delivery that can never be stored (an ordering key the table refuses) | unstorable | parked as poison, answered 2xx, so the provider does not retry what cannot work |
+| An event the provider never stores (`provider.Ignorer`: Slack's `message_deleted`) | ignored | answered 200, written nowhere (not the outbox, not the parked rows), counted in a log line with nothing of the body; a forgery is still 401 |
+| Hydration refused by a rate limit (`provider.ErrRateLimited`) | retryable | the retry ladder, never degraded, so the record is delivered hydrated once the limit allows |
 | Hydration fails | degradable | deliver a minimal record, the change is still tracked |
 | Normalizer fails | non-retryable | dead-letter with the reason; fix and replay |
 | Sink rejects one record | non-retryable | that record dead-letters; the rest of the batch lands. A sink reports it as a `Rejection` and never as a whole-batch action, so a record is never killed without having been offered. The records of a delivery are rows of their own, so the dead letter is per record and the row still finishes as delivered ([ADR 14](adr/0014-prepared-records.md)); replaying the row brings exactly the dead records back |

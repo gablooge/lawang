@@ -1,6 +1,10 @@
 # 18. The Slack provider: a receive time on the request, a scope that is the conversation, and a version that is the ts
 
-Status: accepted, 2026-11-29 (backlog item B15).
+Status: accepted, 2026-11-29 (backlog item B15). Amended the same day after the first review of
+pull request #83, with four decisions the maintainer made: one Slack app per deployment (decisions 2 and 5),
+the scope of every conversation confirmed (decision 3), deletions ignored rather than
+dead-lettered (decision 6), and a rate-limited hydration retried and never degraded, for every
+provider (decision 9).
 
 ## Context
 
@@ -9,7 +13,7 @@ B15 builds the second provider. The backlog item names the Events API, the URL c
 mrkdwn links unwrapped before masking, hydration and normalizer goldens, and its "Done when" adds
 that **a DM's scope is the conversation, never a flag**. Four questions had to be settled first:
 where the replay window gets "now" from (issue #15 carries the question from the review of B06,
-#47), what a Slack subscription row is, what a Slack scope is, and how a Slack version is spelled
+issue #47), what a Slack subscription row is, what a Slack scope is, and how a Slack version is spelled
 for the pipeline ([ADR 12](0012-ledger-supersede-masking.md) decision 1).
 
 **Everything below was checked against Slack's published documentation, not against a live
@@ -34,14 +38,22 @@ value from the delivery, and the zero time is a refusal, not "now". It is read a
 not when the handler starts, so a sender that trickles a captured body in is judged by when it
 finished, which is the stricter reading. HubSpot v3 (B18) has a window too and gets it for free.
 
+The URL challenge is judged by the same clock. `WebhookSource.Handshake` is handed the edge's
+receive time beside the request, so a signed challenge (decision 5) is inside the window of the
+moment the edge received it, and not of a clock the provider reads for itself; `slack.Options.Now`
+paces the rate limiter and nothing else. The first version of this item could not pass it and
+judged the challenge by the provider's clock, which architecture 3.1 says a replay window never
+does.
+
 The window is Slack's own: five minutes either side, inclusive, in whole seconds because that is
 what the header carries. A timestamp from the future is refused like one from the past, as
 Slack's own check does.
 
-### 2. A delivery is looked up by its workspace, and the row records no registration id
+### 2. One Slack app per deployment; a delivery is looked up by its workspace, and the row records no registration id
 
-A Slack app has one request URL and one signing secret and is installed in any number of
-workspaces. Every Events API body names the workspace (`team_id`) and the app (`api_app_id`), and
+**Decided by the maintainer, 2026-11-29: a deployment serves exactly one Slack app.** There is one
+signing secret, `slack.Options.SigningSecret`, and it is that app's. A Slack app has one request
+URL and one signing secret and is installed in any number of workspaces. Every Events API body names the workspace (`team_id`) and the app (`api_app_id`), and
 nothing narrower that Lawang registered. So `DeliveryKeys` returns the team id as `Workspace` and
 nothing as `Subscription`, and `slack.SubscriptionFor` builds the one row shape: `Resource` and
 `Workspace` are the team id, `External` is empty, `Secret` is the app's signing secret.
@@ -52,12 +64,29 @@ connects, so recording the app id there would refuse a tenant's second workspace
 `TestWorkspacesAndTenantsResolveToThemselves` connects two through one app. The hub's
 workspace lookup matches a row with no registration id, which is the case it was written for.
 
-The consequence, stated rather than discovered: **two tenants who connect one workspace through
-one app both verify every delivery from it, and the hub parks it as ambiguous**, which is exactly
-what [ADR 11](0011-hub-resolution.md) decision 5 says it must do. Two tenants on one workspace
-each use an app of their own, whose signing secrets differ.
+The consequence, stated rather than discovered: with one app there is one secret, so **two
+tenants who connect one workspace both verify every delivery from it**. That shape is refused, not
+served:
+
+- **At registration, by B19.** The registrar refuses a second tenant's registration of a workspace
+  another tenant already holds, and it must prove the workspace's team id from Slack itself (the
+  OAuth install's answer, or `auth.test` with the tenant's own token), never take it from the
+  operator: otherwise a tenant that registers another tenant's team id makes every delivery from
+  that workspace ambiguous, a cross-tenant denial of service
+  ([#19](https://github.com/gablooge/lawang/issues/19#issuecomment-7250918257)).
+- **Until B19 lands, by the hub.** Such a delivery is parked as ambiguous and stored under neither
+  tenant, which is what [ADR 11](0011-hub-resolution.md) decision 2 (its table puts "two tenants"
+  under an ambiguous owner) and decision 5 say it must be.
+  `TestTwoTenantsOnOneWorkspaceThroughTheOneAppAreParked` holds it.
+
+The earlier way out, an app per tenant with signing secrets that differ, is gone: decision 5
+checks every challenge against the one secret, so a second app's request URL could never be
+verified in the signed mode.
 
 ### 3. Every conversation's scope is `slack:channel:{id}`, a direct message's included
+
+**Confirmed by the maintainer, 2026-11-29.** The scope is hashed into the record id (ADR 4), so this
+is public contract from v0.1 on, and changing it later would re-key every Slack record.
 
 `scopeFor` builds every Slack scope from the conversation id alone, with the container kind
 `channel`, for a public channel, a private channel, a direct message and a group direct message.
@@ -112,8 +141,9 @@ answers Slack accepts. The challenge is a stranger's text echoed at this origin,
 1 to 256 of `A-Z a-z 0-9 - _` first. The deprecated verification `token` is never read.
 
 When `slack.Options.SigningSecret` is set, the challenge must also carry a valid v0 signature
-under it, inside the window by the provider's own clock (a challenge reaches no hub, so it has no
-`ReceivedAt`), or the answer is 400 with nothing echoed. 401 is not available: the status table
+under it, inside the window of the edge's receive time (decision 1), or the answer is 400 with
+nothing echoed. **The secret is the one app's (decision 2, the maintainer's): the signed mode serves
+exactly one Slack app**, so there is one secret to check a challenge against and no list. 401 is not available: the status table
 keeps it for a delivery whose signature failed, and the edge refuses it from a handshake. With no
 signing secret the challenge is echoed unchecked, which proves only that this endpoint echoes;
 that is the roadmap's "signature-checked when a signing secret is set", and it is what lets an
@@ -129,12 +159,28 @@ change and no dead letter: the lines Slack writes about a channel (joins, leaves
 name, archive, pins, `message_replied`), which a workspace subscribed to message events receives
 whether it wants them or not, and which would otherwise bury the dead letters that matter.
 
-**Everything else is refused as a dead letter**, and two refusals are deliberate:
+**`message_deleted` is ignored and counted, and never stored (decided by the maintainer,
+2026-11-29).** Slack sends it for every deletion in every conversation the app is in, with no way
+to opt out, and its body carries the deleted text in `previous_message`. A dead letter would keep
+exactly what its author removed, in the row an operator browses, and one dead letter per deletion
+would bury the ones that matter. v0.1 produces no tombstone (ADR 4 decision 5), so there is
+nothing to deliver either; a message that already reached a sink stays there until the item that
+ships deletions turns this event into a tombstone.
 
-- `message_deleted`. v0.1 produces no tombstone (ADR 4 decision 5), so a deletion cannot be
-  delivered, and a message that has already reached a sink stays there. That is the one event an
-  operator may need to act on at a sink by hand, so it is visible rather than ignored, as ClickUp's
-  `taskDeleted` is (ADR 15 decision 6). The item that ships deletions turns it into a tombstone.
+It is dropped before anything is written, because the body is what must not be kept. ClickUp never
+has to do this, since it is simply not registered for `taskDeleted` (ADR 15 decision 6); Slack
+cannot be told not to send it. So the provider says so through a new optional capability,
+`provider.Ignorer`, and the hub asks it first: an ignored delivery is answered 200 (the `Ignored`
+verdict) and reaches neither the outbox nor the parked rows, whatever the hub found out about its
+owner, since a delivery with no owner or an ambiguous one would otherwise be parked with its body.
+Verification still runs where there is a candidate, so a forged deletion is still a 401. It is
+counted in one log line naming the provider, the event and what was known about the owner, and
+nothing of the body; there is no metric yet for it to go in (B25). `TestADeletedMessageIsStoredNowhere`
+holds it on every route, and checks that the log line carries no message text. A deletion that
+was stored before this change dead-letters in `Parse`, as before.
+
+**Everything else is refused as a dead letter**, and one refusal is deliberate:
+
 - `app_rate_limited`, Slack's notice that it is dropping this app's events for a workspace. It is
   not a change, and it is the notice an operator most needs to see.
 
@@ -150,6 +196,13 @@ masker cannot recognize; a mail link becomes its address with the scheme removed
 keeps both label and target, because the target may be the content. The full table is on
 `unwrapMrkdwn`.
 
+A telephone link with no label (Slack's clients always send one, a bot need not) has only its
+target, and a bare national number like `5550101234` is a digit run the masker never masks. So a
+global number (`+` then 8 to 15 digits) becomes `+` and its digits, the spelling the masker's
+international rule recognizes, and anything else becomes `[phone]` and the number is dropped:
+regrouping a national number into a spelling the masker would catch means guessing where its
+groups go. `TestSlacksLinksAreMaskedOnceUnwrapped` runs Slack's output through the real masker.
+
 ### 8. Slack is a `Degrader`, except where the audience is unknown
 
 The event carries the channel, which is all the scope is made of, so a record built from the body
@@ -157,7 +210,8 @@ alone derives its scope, external id and version through the same functions as t
 and gets the same id (`TestADegradedMessageHasTheHydratedID`). What it lacks is the author's
 display name. An edit carries no `channel_type`, and its audience then needs `conversations.info`;
 the audience is not in the id, but a guessed audience is still a guess, so such a change returns
-`provider.ErrCannotDegrade` and waits for hydration.
+`provider.ErrCannotDegrade` and waits for hydration. A hydration refused by a rate limit is never
+degraded at all (decision 9): Slack is busy then, not unreachable.
 
 ### 9. Hydration reads the author and, when needed, the conversation; never the history
 
@@ -166,14 +220,31 @@ the audience is not in the id, but a guessed audience is still a guess, so such 
 conversation it is. It never calls `conversations.history` or `conversations.replies`, the two
 methods Slack restricted in 2025 for commercially distributed apps outside the Marketplace
 (issue #38): the text comes from the event, which Slack signed. An API answer about another user
-or another conversation than the one asked for is refused. The rate limiter refuses rather than
-waits, for the reason ClickUp's does, and defaults to 50 a minute, the floor of Slack's Tier 3.
+or another conversation than the one asked for is refused.
+
+The rate limiter is `internal/provider/ratelimit`, the bucket ClickUp uses too, and it is **keyed
+by workspace**, because Slack's limits are per method, per workspace, per app: one workspace's
+burst never spends another's allowance. It refuses rather than waits, for the reason ClickUp's
+does, and defaults to 50 a minute for each workspace, the floor of Slack's Tier 3, covering both
+methods together. A bucket that has refilled is dropped when the limiter reaches its bound of
+keys, which changes no answer.
+
+**A rate-limited hydration is retried and never degraded (decided by the maintainer, 2026-11-29,
+as a pipeline rule for every provider).** The limiter's refusal, a 429 and an `ok: false` with
+`ratelimited` are all `slack.ErrRateLimited`, which wraps `provider.ErrRateLimited`, and
+`internal/pipeline` checks for it with `errors.Is` before it degrades: such a delivery walks the
+retry ladder. A degraded record would have the hydrated record's id and version without the
+author's name, and since the ledger skips an id it already holds, the name would be lost for that
+version for good. Every other hydration error still degrades. ClickUp's limiter refusal wraps the
+same sentinel; ClickUp is not a `Degrader`, so for it nothing changes.
 
 ## Consequences
 
-- The limiter is a copy of ClickUp's refuse-not-wait bucket, not a shared one. Extracting it was
-  left out because B14 was changing ClickUp's limiter (it gained `wait`) while this item was
-  built; once both are merged, one package can hold the bucket.
+- One limiter package serves both providers (`internal/provider/ratelimit`): a single bucket for
+  ClickUp, whose limit is per token, with its refuse and wait behaviour unchanged, and a bucket
+  per workspace for Slack.
+- `provider.ErrRateLimited` and `provider.Ignorer` are new at the provider interface, and
+  `WebhookSource.Handshake` takes the receive time. A provider that wants neither does nothing.
 - Nothing registers the provider in `cmd/lawang`. It has no `Registrar` until B19, so `/v1` could
   not connect a workspace, and a registered provider with no rows would only park every delivery.
 - The record `kind` set (#52) is not short of anything Slack sends in v0.1: a message is
