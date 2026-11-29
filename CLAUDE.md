@@ -21,10 +21,14 @@ and nothing that points at a machine of theirs.
   for writing and for reviewing; the section below is only how they fit together.
 - Gatherlane: an optional status board for agent fleets. Where its `gatherlane` command is
   installed, each agent reports its status and checks its pause flag, as the "Gatherlane status"
-  section of its file says. Where it is not, the agents skip that section and say so. The ids are
-  `lawang/implementer`, `lawang/pr-reviewer` and `lawang/bizdev`, as each agent's file names them.
-  This file does not need to name them again for the section to apply: an installed `gatherlane`
-  command is the only condition.
+  section of its file says. Where it is not, the agents skip that section and say so. An installed
+  `gatherlane` command is the only condition. The ids, which each agent's file also names (keep
+  the two in step), are:
+  - Gatherlane id for implementer: lawang/implementer
+  - Gatherlane id for pr-reviewer: lawang/pr-reviewer
+  - Gatherlane id for bizdev: lawang/bizdev
+
+  The main session has no id and does not report.
 
 ## "Continue" means
 
