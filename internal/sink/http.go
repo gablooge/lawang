@@ -128,6 +128,9 @@ type HTTPConfig struct {
 //
 //	{"v":1,"records":[<record document>, ...]}
 //
+// The object has exactly these two members and never a third (ADR 13, "The request carries
+// records and nothing else").
+//
 // Each element is a record document exactly as record.Record.MarshalJSON writes it. The tenant is
 // in no field: the receiver learns it from the credential, which is the trust root for a sink
 // delivery (architecture section 4). "v" is the version of this protocol, ProtocolVersion, and
