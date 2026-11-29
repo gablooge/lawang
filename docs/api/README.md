@@ -218,7 +218,7 @@ worker, which the compose stack sets for its stub sink. The worker reads the sin
 delivery, and rows that waited for one are delivered.
 
 ```sh
-printf '{"endpoint":"https://receiver.example.com/records","token":"%s"}' "$SINK_TOKEN" |
+printf '{"endpoint":"https://receiver.example.com/records","token":"%s"}' "$LAWANG_SINK_TOKEN" |
   curl -sS -H @"$LAWANG_AUTH" -H 'Content-Type: application/json' -X PUT \
     --data-binary @- "$LAWANG_API_URL/v1/sink"
 ```
@@ -231,7 +231,7 @@ printf '{"endpoint":"https://receiver.example.com/records","token":"%s"}' "$SINK
 Putting it again replaces it. A plain `http` endpoint without the switch is refused, naming it:
 
 ```sh
-printf '{"endpoint":"http://receiver.example.com/records","token":"%s"}' "$SINK_TOKEN" |
+printf '{"endpoint":"http://receiver.example.com/records","token":"%s"}' "$LAWANG_SINK_TOKEN" |
   curl -sS -H @"$LAWANG_AUTH" -H 'Content-Type: application/json' -X PUT \
     --data-binary @- "$LAWANG_API_URL/v1/sink"
 ```

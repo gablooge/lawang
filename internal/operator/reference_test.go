@@ -38,9 +38,9 @@ const (
 )
 
 var referenceEnv = map[string]string{
-	"CLICKUP_TOKEN": referenceToken,
-	"WRONG_TOKEN":   "lawang-test-a-token-clickup-refuses",
-	"SINK_TOKEN":    "lawang-test-sink-token-4e1b",
+	"CLICKUP_TOKEN":     referenceToken,
+	"WRONG_TOKEN":       "lawang-test-a-token-clickup-refuses",
+	"LAWANG_SINK_TOKEN": "lawang-test-sink-token-4e1b",
 }
 
 // readmeStep is one step of the reference: the request its curl command sends and the answer it
