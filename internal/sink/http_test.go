@@ -536,6 +536,38 @@ func TestTheRequestCarriesTheTenantsCredentialAndNoTenantField(t *testing.T) {
 	}
 }
 
+// TestTheRequestHasExactlyTheMembersVAndRecords pins the closed request of ADR 13, "The request
+// carries records and nothing else": within v1 the object has the members "v" and "records" and
+// no third. A prefix and a suffix check cannot hold this, and neither can a decode into a struct,
+// because encoding/json ignores a member it has no field for, which is exactly how a v1 receiver
+// would miss memberships sent as a new member. So the body is decoded into a map and its keys are
+// compared whole.
+func TestTheRequestHasExactlyTheMembersVAndRecords(t *testing.T) {
+	t.Parallel()
+	var body []byte
+	s := serving(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}, sink.HTTPConfig{
+		Token: func(_ context.Context, tn tenancy.ID) (string, error) { return "token-for-" + tn.String(), nil },
+	})
+	if _, err := s.Deliver(context.Background(), tenantA, []record.Record{rec(t, tenantA)}); err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(body, &members); err != nil {
+		t.Fatalf("the posted body %q is not a JSON object: %v", body, err)
+	}
+	got := make([]string, 0, len(members))
+	for k := range members {
+		got = append(got, k)
+	}
+	slices.Sort(got)
+	if want := []string{"records", "v"}; !slices.Equal(got, want) {
+		t.Errorf("the request carries the members %q, want exactly %q", got, want)
+	}
+}
+
 // TestAVerdictOnTheRequestHaltsAndKillsNoRecord is should-fix 5 of the round 2 review. These
 // statuses say something about the request this sink built, its size, its URL, its media type
 // or its protocol version, and nothing about any record in it. Treating them as the receiver

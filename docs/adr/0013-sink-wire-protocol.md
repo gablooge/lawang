@@ -162,15 +162,20 @@ access sync, [issue #36](https://github.com/gablooge/lawang/issues/36), B24), tr
 that a v1 receiver cannot mistake for this one: a request to an endpoint of its own, or a request
 whose `v` is not 1, which a v1 receiver refuses with 426. Which of the two is decided with #36.
 
-The reason is the gap this protocol leaves on purpose in the other direction. A receiver must
-refuse a `v` it does not know, but nothing tells it to refuse a member it does not know, and an
-ordinary JSON decoder ignores one. If memberships rode in this object as a new member, every
+The reason is a gap in the request. What this protocol leaves open on purpose is the answer
+(option E was refused so that it can grow) and the record document (ADR 4, decision 4), but the
+request envelope was never specified until this section. A receiver must refuse a `v` it does
+not know, but nothing told it to refuse a member it does not know, and an ordinary JSON decoder
+ignores one. If memberships rode in this object as a new member, every
 receiver written against v1 would answer 2xx to a request whose revocations it never read, and
 Lawang would mark them delivered. A removed person would keep access with no error anywhere,
 which is the failure this project exists to prevent.
 
 So a receiver may rely on it: a v1 request holds records and nothing else. A receiver may also
 refuse a v1 request that carries any other member (400, which halts); Lawang never sends one.
+Only the envelope is closed: a record document inside `records` stays open to new fields (ADR 4,
+decision 4), so a strict receiver must not refuse a whole request over a record field it does not
+know, which would halt that tenant over a new optional field.
 
 It costs nothing today: the sink already sends exactly these two members. It was found while
 working out a receiver that writes Punk Records stores (`growth/punk-records-integration.md`,
