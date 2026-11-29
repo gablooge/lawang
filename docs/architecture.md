@@ -1123,6 +1123,12 @@ the per-tenant credential ([section 4](#4-trust-model)), and a tenant with no cr
 refusal, not a default. The sink sends at most `MaxRequestBytes` (8 MiB by default) in one
 request and splits a batch into as many requests as that takes.
 
+The request object has exactly these two members, in every v1 request. Anything that is not a
+record, memberships first, travels as its own message (an endpoint of its own, or a `v` that is
+not 1), never as a new member here: a v1 receiver that ignores an unknown member would answer 2xx
+to revocations it never read ([ADR 13](adr/0013-sink-wire-protocol.md), "The request carries
+records and nothing else").
+
 *The answer, on a 2xx.* The batch landed. An empty body, whitespace, or `{}` means every record
 was taken. Any other body **must** be a JSON object carrying a `rejected` member, spelled exactly
 that way, **whose value is a JSON list**:
