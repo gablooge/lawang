@@ -45,7 +45,7 @@ bound by, so you cannot meaningfully approve it: review it as usual, then set
    `origin/<headRefName>`: a branch from a fork is not on `origin`, and a fork's branch that shares
    a name with one here (a fork's `main`) would put a different branch under review, whose diff
    can be empty:
-   `git fetch origin && git fetch origin "+refs/pull/NN/head:refs/remotes/origin/pr/NN" && git checkout --detach origin/pr/NN`
+   `git fetch origin && git fetch origin "+refs/pull/NN/head:refs/review/pr/NN" && git checkout --detach refs/review/pr/NN`
 5. The diff under review is `git diff origin/<baseRefName>...HEAD`. Pull requests here are often
    stacked, so the base is frequently another feature branch. Review only this diff; do not
    re-review the base.
