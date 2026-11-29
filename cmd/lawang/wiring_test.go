@@ -33,7 +33,7 @@ func emptyRegistry(t *testing.T) *provider.Registry {
 // testHandler is the handler serve builds, with no provider registered and nothing to store.
 func testHandler(t *testing.T) http.Handler {
 	t.Helper()
-	h, err := newHandler(emptyRegistry(t), stubHub{}, "", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h, err := newHandler(emptyRegistry(t), stubHub{}, "", slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	if err != nil {
 		t.Fatalf("newHandler: %v", err)
 	}
@@ -80,7 +80,7 @@ func TestTheWebhookEndpointIsMounted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err := newHandler(reg, stubHub{}, "", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler, err := newHandler(reg, stubHub{}, "", slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	if err != nil {
 		t.Fatalf("newHandler: %v", err)
 	}

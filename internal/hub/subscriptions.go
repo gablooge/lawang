@@ -193,3 +193,93 @@ func validate(sub provider.Subscription) error {
 func storable(s string) bool {
 	return utf8.ValidString(s) && strings.IndexByte(s, 0) < 0
 }
+
+// MaxListed bounds what List returns for one tenant and provider. A registrar creates one
+// subscription per resource it covers (one per ClickUp workspace), so a tenant with more than this
+// at one provider is a registrar that has gone wrong, and List refuses rather than truncating: a
+// cut-short list handed to a deletion would leave webhooks registered that nothing deregisters.
+const MaxListed = 1000
+
+// ErrTooManySubscriptions reports a tenant with more than MaxListed subscriptions at one provider.
+var ErrTooManySubscriptions = errors.New("hub: more subscriptions than one listing returns")
+
+// List returns one tenant's subscriptions at one provider, ordered by resource, for the operator
+// API (B14): what a connection has registered, what a re-registration updates in place and what a
+// deletion deregisters.
+//
+// Every returned subscription has an empty Secret. That is the point and not an omission: the two
+// candidate queries of the accept path are the only readers of that column in the program
+// (UpsertSubscription says why), and nothing a registrar does to an existing registration needs
+// the old secret, since updating or deleting a provider-side webhook is authenticated with the
+// tenant's API token and not with it.
+func (s *Subscriptions) List(ctx context.Context, t tenancy.ID, providerKey string) ([]provider.Subscription, error) {
+	if _, err := tenancy.Parse(string(t)); err != nil {
+		return nil, fmt.Errorf("%w: tenant: %w", ErrInvalidSubscription, err)
+	}
+	if !record.ValidProviderKey(providerKey) {
+		return nil, fmt.Errorf("%w: provider is not a provider key", ErrInvalidSubscription)
+	}
+	var out []provider.Subscription
+	err := s.db.TenantTx(ctx, t, func(tx pgx.Tx) error {
+		rows, err := hubdb.New(tx).ListSubscriptions(ctx, hubdb.ListSubscriptionsParams{
+			TenantID: t.String(),
+			Provider: providerKey,
+			MaxRows:  MaxListed + 1,
+		})
+		if err != nil {
+			return err
+		}
+		if len(rows) > MaxListed {
+			return ErrTooManySubscriptions
+		}
+		out = make([]provider.Subscription, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, provider.Subscription{
+				ID:        r.ID,
+				Tenant:    t, // the bound tenant: row-level security returns no other
+				Provider:  r.Provider,
+				Resource:  r.Resource,
+				Workspace: r.WorkspaceID,
+				External:  r.ExternalID,
+			})
+		}
+		return nil
+	})
+	if errors.Is(err, ErrTooManySubscriptions) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("hub: list subscriptions: %w", err)
+	}
+	return out, nil
+}
+
+// ErrNoSuchSubscription reports a Delete of a subscription this tenant does not have, which
+// includes one that belongs to another tenant: row-level security makes the two
+// indistinguishable, on purpose.
+var ErrNoSuchSubscription = errors.New("hub: no such subscription")
+
+// Delete removes one of a tenant's subscriptions. The caller has deregistered the provider-side
+// webhook first (provider.Registrar.Deregister): a row deleted before its webhook is a webhook
+// that goes on posting deliveries nobody owns, each of them parked.
+//
+// Deliveries already accepted for the subscription stay in the outbox: they are the tenant's, they
+// were verified when they arrived, and nothing in the drain reads the subscription again.
+func (s *Subscriptions) Delete(ctx context.Context, t tenancy.ID, id string) error {
+	if _, err := tenancy.Parse(string(t)); err != nil {
+		return fmt.Errorf("%w: tenant: %w", ErrInvalidSubscription, err)
+	}
+	var n int64
+	err := s.db.TenantTx(ctx, t, func(tx pgx.Tx) error {
+		var err error
+		n, err = hubdb.New(tx).DeleteSubscription(ctx, hubdb.DeleteSubscriptionParams{TenantID: t.String(), ID: id})
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("hub: delete subscription: %w", err)
+	}
+	if n == 0 {
+		return ErrNoSuchSubscription
+	}
+	return nil
+}

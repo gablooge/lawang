@@ -42,11 +42,13 @@ One binary, two roles, one database.
 | **serve** | `lawang serve` | Operator API under `/v1` and the webhook edge under `/ingress/{provider}` | Horizontal and stateless: verification and accept need only Postgres |
 | **worker** | `lawang worker` | Drains the outbox, renews subscriptions, reconciles, syncs access, sweeps retention | Horizontal: rows are claimed with `FOR UPDATE SKIP LOCKED`; cluster-wide sweeps elect a single runner with an advisory lock |
 
-Other subcommands: `migrate`, `connect <provider>`, `reconcile <tenant> <provider>`, `version`.
+Other subcommands: `migrate`, `operator issue|revoke <tenant>`, `connect <provider>`,
+`reconcile <tenant> <provider>`, `version`.
 
 **`lawang worker` is not wired up yet** (as of B10). The drain is a package, `internal/worker`,
 used by its tests and by B12, and the command exits with "not built yet": a drain needs a sink
-per tenant, and that configuration arrives with the vault (B13) and the operator API (B14).
+per tenant, and nothing configures one yet: B14's operator API connects a tenant's providers and
+does not configure its sink.
 This table describes the role the command will have, and everything else in this document
 describes the drain as it is built.
 
@@ -58,8 +60,10 @@ service itself never connects as a superuser), `migrate` once, `serve`, and a fa
 built from the ClickUp fixtures, with every secret generated into an ignored `.env` and none
 written in the file. It runs with `LAWANG_ENV=production`, and every Lawang service shares one
 `LAWANG_VAULT_KEY`, because the local vault is a table and a key, and a credential sealed by one
-process must open in another. The worker and the stub sink join the stack with B14, which is
-what gives a tenant its sink.
+process must open in another. Since B14, `serve` in the stack mounts `/v1` and registers ClickUp,
+against `api.clickup.com` until the stack sets `LAWANG_CLICKUP_API_URL` to the fake (with
+`LAWANG_INSECURE_PROVIDER_APIS=true`, since the fake has no certificate). The worker and the stub
+sink join the stack once a tenant can be given a sink, which is B27's second half.
 
 There is **no message broker**. The only queue is the `outbox` table. Retries and the dead-letter
 queue are row states, not topics, so replaying a dead letter is an `UPDATE`, not a re-publish.
@@ -468,6 +472,14 @@ Three roots of trust, and nothing else can establish a tenant:
 | `/ingress/{provider}` | provider signature over the raw bytes, and over the public URL where the scheme covers it | the owned subscription row that verified it |
 | sink delivery | per-tenant sink credential | Lawang, from the outbox row |
 
+**The operator credential** is a bearer token, `lwo_` and 32 random bytes, issued by
+`lawang operator issue <tenant>` and printed once. The database keeps its SHA-256 and never the
+token, and the lookup runs before any tenant is bound, so it is the resolver's: `lawang_resolver`
+reads two columns of `operator_credentials` and nothing else there. A request without exactly one
+well-formed, held credential is a 401 before anything else about it is read, and no path, query or
+body of `/v1` can name a tenant. The sentinel tenant can hold none, by a foreign key to `tenants`,
+which refuses it ([ADR 17](adr/0017-operator-api.md)).
+
 **Nothing a sender writes may reach a signature base string.** Some schemes sign more than the
 body: HubSpot v3 signs the request method, the full public request URI, the body and a timestamp
 header. The method, the body and the timestamp are the sender's and are supposed to be, because
@@ -513,7 +525,7 @@ on a transaction-local setting. If the setting is missing, a query returns zero 
 | Role | Purpose |
 |---|---|
 | `lawang` | the application role; `NOSUPERUSER NOBYPASSRLS`, so RLS actually applies |
-| `lawang_resolver` | reads only the delivery-resolution columns of subscriptions, because it has to derive the tenant and so cannot be filtered by it |
+| `lawang_resolver` | reads only the delivery-resolution columns of subscriptions, and the token hash and tenant of operator_credentials, because it has to derive the tenant (of a delivery, of a `/v1` request) and so cannot be filtered by it |
 | `lawang_worker` | claims outbox rows across tenants, in a transaction that does nothing else; the work on each row then runs in a second transaction, as `lawang`, bound to that row's tenant |
 
 The resolver and worker roles are granted with `INHERIT FALSE` and entered explicitly with
@@ -527,8 +539,9 @@ The `secret` is the webhook verification secret, which is the one credential the
 and is deliberately not a vault entry: the vault is keyed by tenant, and this is the path that does
 not know the tenant yet ([ADR 11](adr/0011-hub-resolution.md)). It is also still in a plain column
 after B13: ADR 11 assigned encrypting it to that item, B13 did not do it, and
-[ADR 16](adr/0016-vault-key-source.md) decision 6 says why, what the plain column costs and which
-item owns it now (B14).
+[ADR 16](adr/0016-vault-key-source.md) decision 6 says why and what the plain column costs. It
+named B14, which declined it ([ADR 17](adr/0017-operator-api.md)); it is tracked as an issue of its
+own.
 
 **A helper-role transaction is cross-tenant until it ends.** Permissive policies are ORed together,
 so once a helper role's policy applies (`TO lawang_worker USING (true)`, for example), binding a
@@ -877,7 +890,9 @@ type URLSigner interface {
 }
 
 type Registrar interface {
-	Register(ctx context.Context, t Tenant, cred Credential) ([]Subscription, error)
+	// existing is what the tenant already has at this provider, without secrets, so that a
+	// re-registration updates it in place (ADR 17).
+	Register(ctx context.Context, t Tenant, cred Credential, existing []Subscription) ([]Subscription, error)
 	Renew(ctx context.Context, s Subscription) (Subscription, error)
 	Deregister(ctx context.Context, s Subscription) error
 }
@@ -996,9 +1011,15 @@ rewrite, and the rewrite is not free once a provider package implements it.
 The first package to implement any of them is `internal/provider/clickup` (B11):
 `Provider` and `WebhookSource`, and deliberately not `Degrader`, because a ClickUp webhook body
 does not carry the list a task is in and a degraded record would need a guessed scope
-([ADR 15](adr/0015-clickup-provider.md)). It is **not registered in `cmd/lawang` yet**: hydration
-needs one API token per tenant, which the vault (B13) and `lawang connect` (B14) supply, so the
-registry is still built empty and every `/ingress/{provider}` is still a 404.
+([ADR 15](adr/0015-clickup-provider.md)). It is also a `Registrar` since B14 (ADR 17): it creates
+one workspace-level webhook per workspace the token can see, updates an existing one in place
+(`PUT /webhook/{id}`) rather than creating a second, and deletes what a failed registration
+created, waiting for the rate limiter where hydration is refused by it. The operator API undoes a
+completion whose rows could not all be written, webhooks, rows and credential together, so neither
+a refused row nor a refused token leaves anything behind. `lawang serve` registers it, hydrating
+with each tenant's token from the vault, calling the API at `LAWANG_CLICKUP_API_URL` (https only,
+unless `LAWANG_INSECURE_PROVIDER_APIS` is true) and registering its webhooks at
+`LAWANG_PUBLIC_BASE_URL` followed by `/ingress/clickup`.
 
 `Credential` is the one exception at the provider interface, and it stays opaque there. `Registrar`
 cannot be written without naming it, and no two providers' credentials have a field in common, so
@@ -1037,12 +1058,15 @@ uses one:
 plain `subscriptions.secret` column: the accept path needs it before it knows the tenant, and
 every `Vault` method takes one, so serving it is a second seam beside the vault rather than a
 caller of it. ADR 11 assigned the encryption to B13, B13 left the column as it is, and
-[ADR 16](adr/0016-vault-key-source.md) decision 6 records the deferral, what the plain column
-costs and which item owns it now (B14).
+[ADR 16](adr/0016-vault-key-source.md) decision 6 records the deferral and what the plain column
+costs. It named B14 as the owner, and B14 declined it ([ADR 17](adr/0017-operator-api.md)): only
+`local` can seal a value of Lawang's own, and which other backends ship is still open, so it is
+an item of its own.
 
-Nothing in `cmd/lawang` builds a vault yet. `lawang connect` and the operator API (B14) are the
-items that do, which is also where the per-tenant sink configuration arrives, so the provider
-registry stays empty until then.
+`lawang serve` builds the `local` vault (B14). There is no backend selector: `nango` and
+`azureapp` are built and not wired into the binary, pending the maintainer's decision on whether
+they ship. The per-tenant sink configuration the drain needs is not part of the operator API yet;
+it arrives with the wiring of `lawang worker`.
 
 Built-in implementations planned for v0.1:
 
@@ -1180,7 +1204,7 @@ reader folds it by `id`, taking the last line for an id.
 ## 8. Package layout
 
 ```text
-cmd/lawang/         main: serve | worker | migrate | connect | reconcile | version
+cmd/lawang/         main: serve | worker | migrate | operator | connect | reconcile | version
 internal/
   appversion/         the release version set by the linker, or the VCS revision of a dev build
   config/             environment config, fail-closed defaults
@@ -1200,7 +1224,7 @@ internal/
   worker/             drain and sweeps as independent goroutines
   reconcile/          cursors and chunked replay
   access/             membership diff, identity resolution
-  api/                the /v1 operator API
+  operator/           the /v1 operator API: operator credentials, providers, the connection lifecycle
   vault/              Vault interface and implementations
   sink/               Sink interface and implementations
   provider/           Provider interfaces and the registry

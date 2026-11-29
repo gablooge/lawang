@@ -32,10 +32,10 @@ clean, permission-stamped record delivered exactly once to your memory, search, 
 > `X-Signature`, parses a delivery, hydrates a task (and a comment's parent task) through a rate
 > limiter that refuses rather than waits, and normalizes a comment into the comment and its
 > parent, against payloads built from ClickUp's published documentation until B12 records real
-> ones. **It is not registered in the binary yet**, because hydration needs one API token per
-> tenant and the vault brings those, so every `/ingress/{provider}` segment is still a 404, and
-> `lawang worker` is not wired up yet either: the drain is a package, and the command needs the
-> per-tenant sink configuration that the vault and the operator API bring. **All of it is
+> ones. `lawang serve` registers it, so a signed delivery for a connected workspace is stored,
+> but `lawang worker` is not wired up yet: the drain is a package, and the command needs a
+> per-tenant sink configuration that nothing provides yet, so a stored delivery waits in the
+> outbox. **All of it is
 > demonstrated together even so**: [`internal/acceptance`](internal/acceptance) composes the edge,
 > the hub, the ClickUp provider, the pipeline, the drain and the strict sink over a real Postgres
 > and a real socket, with a fake ClickUp API behind the provider, and every line of M1's acceptance
@@ -48,12 +48,17 @@ clean, permission-stamped record delivered exactly once to your memory, search, 
 > is worth nothing, a row moved between tenants no longer decrypts, and a plaintext row is refused
 > by name rather than handed out. A deployment that already runs Nango can point at that instead,
 > and Microsoft Graph's client credentials have an implementation of their own. Production refuses
-> to start without a key. Nothing builds a vault in the binary yet: the command that connects a
-> provider is the next item. **A compose stack runs it locally with nothing but Docker**:
-> `make compose-up` generates the passwords and the vault key, builds the static image, and starts
-> Postgres (bootstrapped as the non-superuser role), the migrations, `serve` and a fake ClickUp
-> API. The worker joins it, and the M1 acceptance test runs against it, once the operator API can
-> configure a tenant's sink and credentials. The design
+> to start without a key. **The operator API is built too**: `lawang operator issue <tenant>`
+> prints a bearer token whose tenant is the only one its requests can touch, and through `/v1` a
+> connection to a provider is created, completed with a credential (sealed into the vault, and
+> ClickUp's webhooks registered, updated in place on a second completion) and deleted (every
+> webhook deregistered at the provider first). `lawang connect clickup` does the first two from
+> the environment, never from an argument. **A compose stack runs it locally with nothing but
+> Docker**: `make compose-up` generates the passwords and the vault key, builds the static image,
+> and starts Postgres (bootstrapped as the non-superuser role), the migrations, `serve` (with `/v1`
+> mounted and ClickUp registered) and a fake ClickUp API. Pointing `serve` at that fake, the
+> worker, and the M1 acceptance test against the stack are still to come: the drain needs a sink
+> per tenant, which nothing configures yet. The design
 > is written down in [docs/architecture.md](docs/architecture.md), the build order in
 > [docs/roadmap.md](docs/roadmap.md),
 > and day-to-day progress in [docs/backlog.md](docs/backlog.md). The first release, v0.1.0, is the

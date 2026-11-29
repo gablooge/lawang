@@ -288,17 +288,39 @@ type URLSigner interface {
 // one the webhooks carry is a subscription that never matches a candidate, and every delivery it
 // was made for is parked as unowned.
 type Registrar interface {
-	// Register creates the provider-side webhooks for one tenant and returns what it created, one
-	// Subscription per resource. It talks to the provider's API, so it never runs on the accept
-	// path and never inside a transaction.
-	Register(ctx context.Context, t tenancy.ID, cred Credential) ([]Subscription, error)
+	// Register creates or updates the provider-side webhooks for one tenant and returns them, one
+	// Subscription per resource it covers, each with the secret its deliveries will be signed
+	// with. It talks to the provider's API, so it never runs on the accept path and never inside
+	// a transaction.
+	//
+	// existing is what the tenant already has registered at this provider, as
+	// hub.Subscriptions.List returns it (so every Secret in it is empty). A registrar updates an
+	// existing registration in place where the provider allows it rather than creating a second
+	// one beside it, so a re-registration keeps its webhook id and never leaves the replaced one
+	// posting deliveries no row records (ADR 15, ADR 17). The caller stores what is returned,
+	// which updates rows in place on (tenant, provider, resource), and deregisters and deletes
+	// each existing subscription whose resource is no longer among them.
+	//
+	// A credential the provider will not take is ErrBadCredential, so the operator API can tell
+	// the operator's mistake from the provider's outage.
+	Register(ctx context.Context, t tenancy.ID, cred Credential, existing []Subscription) ([]Subscription, error)
 	// Renew extends a registration that expires (a Microsoft Graph subscription lasts hours) and
 	// returns it as it now stands. A provider whose registrations do not expire returns s.
 	Renew(ctx context.Context, s Subscription) (Subscription, error)
 	// Deregister removes the provider-side webhook. It is called before the row is deleted, so a
-	// deployment that is taken down stops being sent deliveries it would only park.
+	// deployment that is taken down stops being sent deliveries it would only park. A webhook the
+	// provider no longer has is already deregistered, and is not an error.
 	Deregister(ctx context.Context, s Subscription) error
 }
+
+// ErrBadCredential reports a credential a provider will not take: a field it needs is missing,
+// or the provider's API refused it. Its message names the field or the status, never a value.
+var ErrBadCredential = errors.New("provider: the credential was refused")
+
+// ErrNotConfigured reports a registration this deployment cannot make, because something only
+// the operator of the deployment can set is missing: for a webhook, the public URL a provider
+// would post to (LAWANG_PUBLIC_BASE_URL). It is a refusal and never a guess at the URL.
+var ErrNotConfigured = errors.New("provider: this deployment is not configured for it")
 
 // Credential is one tenant's credential for one provider, as the vault hands it out: the API token
 // or client secret a Registrar authenticates with, and that hydration uses later.
@@ -338,6 +360,11 @@ type Subscription struct {
 	// Secret is what deliveries of this registration are signed with, and the only credential the
 	// accept path needs. It is secret material: it is never logged, never returned to a caller
 	// outside Lawang, and LogValue and String keep it out of a log line and out of an error.
+	//
+	// Where it is set depends on where the Subscription came from. A Registrar sets it, because
+	// the provider has just issued it. hub.Subscriptions.Register hands back the caller's own
+	// value and never one read out of the table, and hub.Subscriptions.List leaves it empty: the
+	// accept path's two candidate queries are the only readers of that column in the program.
 	//
 	//nolint:gosec // G117: it is a secret on purpose. This struct is never marshalled to JSON (the
 	// operator API of B14 has its own shape), the column it is stored in is granted to the

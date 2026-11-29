@@ -166,6 +166,13 @@ case $pg in
 esac
 pass "serve answers /healthz and is published on $published, and Postgres is not published"
 
+# 7b. The operator API is mounted, and asks for a credential before anything else.
+case $(probe http://serve:8080/v1/health) in
+*"HTTP/1.1 401"*) ;;
+*) fail "serve did not answer /v1/health without a credential with 401" ;;
+esac
+pass "the /v1 operator API is mounted and refuses a request with no credential"
+
 # 8. The fake ClickUp API answers the fixtures and refuses what the real one refuses.
 task=/api/v2/task/86a1b2
 auth="Authorization: a-token-of-this-check"

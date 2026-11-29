@@ -51,13 +51,25 @@ type Config struct {
 	// development generates one, so a Config that exists carries a key; see Load, ADR 16 and
 	// open decision 7.
 	//
-	// Nothing in the binary builds a vault yet: a vault is used by "lawang connect" and the
-	// operator API, which are backlog item B14, the way PublicBaseURL above was read here before
-	// B07 mounted the edge. The key is validated at start-up even so, because the alternative is
-	// a deployment that comes up, accepts deliveries, and refuses every credential operation
+	// serve builds the local vault with it (B14), for the operator API and for ClickUp's
+	// hydration. The key is validated at start-up by every role, because the alternative is a
+	// deployment that comes up, accepts deliveries, and refuses every credential operation
 	// afterwards.
 	VaultKey MasterKey
+
+	// ClickUpAPIURL is where the ClickUp provider sends its API calls, every one of which carries a
+	// tenant's ClickUp token: an origin, scheme and host and port with nothing after them.
+	// DefaultClickUpAPIURL unless LAWANG_CLICKUP_API_URL says otherwise, which a test stack does
+	// to point it at a fake ClickUp.
+	ClickUpAPIURL string
+
+	// InsecureProviderAPIs is LAWANG_INSECURE_PROVIDER_APIS: whether a provider API URL may be
+	// plain http. It is false unless it is asked for by name, in every environment.
+	InsecureProviderAPIs bool
 }
+
+// DefaultClickUpAPIURL is ClickUp's own API.
+const DefaultClickUpAPIURL = "https://api.clickup.com"
 
 // defaultListenAddr is where serve listens when LAWANG_LISTEN_ADDR is unset.
 const defaultListenAddr = ":8080"
@@ -68,6 +80,7 @@ var (
 	envValues       = []string{string(Production), string(Development)}
 	logLevelValues  = []string{"debug", "info", "warn", "error"}
 	logFormatValues = []string{"json", "text"}
+	insecureValues  = []string{"false", "true"}
 )
 
 // Variable documents one environment variable that Load reads.
@@ -135,6 +148,22 @@ func Variables() []Variable {
 				"so a credential stored in development cannot be read again after a restart.",
 		},
 		{
+			Name: "LAWANG_CLICKUP_API_URL",
+			Doc: "Where the ClickUp provider sends its API calls, an origin with nothing after it " +
+				"(https://host or https://host:port). Every call carries a tenant's ClickUp token, so " +
+				"it must be https unless LAWANG_INSECURE_PROVIDER_APIS is true. A test stack sets it " +
+				"to a fake ClickUp.",
+			Default: DefaultClickUpAPIURL,
+		},
+		{
+			Name: "LAWANG_INSECURE_PROVIDER_APIS",
+			Doc: "Allows a provider API URL (LAWANG_CLICKUP_API_URL) to be plain http, which sends " +
+				"tenants' provider tokens unencrypted. For a test stack whose fake provider has no " +
+				"certificate, and for nothing else. serve logs a warning at start while it is true.",
+			Values:  slices.Clone(insecureValues),
+			Default: "false",
+		},
+		{
 			Name:    "LAWANG_LOG_LEVEL",
 			Doc:     "The lowest level that is logged. Case does not matter.",
 			Values:  slices.Clone(logLevelValues),
@@ -170,6 +199,8 @@ func (c Config) LogValue() slog.Value {
 		slog.String("public_base_url", c.PublicBaseURL),
 		// Where the vault's key came from, never the key: see MasterKey.
 		slog.Any("vault_key", c.VaultKey),
+		slog.String("clickup_api_url", c.ClickUpAPIURL),
+		slog.Bool("insecure_provider_apis", c.InsecureProviderAPIs),
 	)
 }
 
@@ -257,6 +288,25 @@ func Load(getenv func(string) string) (Config, error) {
 		errs = append(errs, errors.New("LAWANG_VAULT_KEY: required in production"))
 	}
 
+	// The ClickUp API URL, and the one switch that lets it be plain http. Both are read whatever the
+	// other says, so that a refusal of either is reported together with the other.
+	switch v := getenv("LAWANG_INSECURE_PROVIDER_APIS"); v {
+	case "", "false":
+	case "true":
+		cfg.InsecureProviderAPIs = true
+	default:
+		errs = append(errs, notOneOf("LAWANG_INSECURE_PROVIDER_APIS", insecureValues))
+	}
+	cfg.ClickUpAPIURL = DefaultClickUpAPIURL
+	if v := getenv("LAWANG_CLICKUP_API_URL"); v != "" {
+		origin, err := checkProviderAPIURL(v, cfg.InsecureProviderAPIs)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("LAWANG_CLICKUP_API_URL: %w", err))
+		} else {
+			cfg.ClickUpAPIURL = origin
+		}
+	}
+
 	if v := strings.ToLower(getenv("LAWANG_LOG_LEVEL")); v != "" {
 		// Only the documented names. slog on its own would also take offsets such as "info+2",
 		// which the usage text does not list. Its parse error quotes its input, so it is
@@ -282,6 +332,29 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, errors.Join(errs...)
 	}
 	return cfg, nil
+}
+
+// checkProviderAPIURL holds a provider API URL to an origin: http or https, a host, an optional
+// port, and nothing else (no credentials, no path, no query, no fragment), and returns it as
+// scheme://host. Plain http is refused unless insecure is set, because every request to it carries
+// a tenant's token. No error quotes the value.
+func checkProviderAPIURL(raw string, insecure bool) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Opaque != "" || u.User != nil || (u.Path != "" && u.Path != "/") ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", errors.New("must be an origin, scheme://host or scheme://host:port, with nothing after it")
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !insecure {
+			return "", errors.New("must be https: it receives every tenant's provider token, and plain http is " +
+				"allowed only with LAWANG_INSECURE_PROVIDER_APIS=true")
+		}
+	default:
+		return "", errors.New("must be an http or https URL")
+	}
+	return u.Scheme + "://" + u.Host, nil
 }
 
 // checkListenAddr requires host:port or :port with a numeric port. It is checked in Load because

@@ -14,14 +14,17 @@ import (
 	"github.com/gablooge/lawang/internal/config"
 	"github.com/gablooge/lawang/internal/hub"
 	"github.com/gablooge/lawang/internal/ingress"
+	"github.com/gablooge/lawang/internal/operator"
 	"github.com/gablooge/lawang/internal/provider"
+	"github.com/gablooge/lawang/internal/provider/clickup"
 	"github.com/gablooge/lawang/internal/store"
+	"github.com/gablooge/lawang/internal/vault"
 )
 
 const shutdownGrace = 15 * time.Second
 
-// serve runs the HTTP role until ctx is cancelled: the webhook edge under /ingress/{provider} and
-// /healthz, on one handler that internal/ingress builds.
+// serve runs the HTTP role until ctx is cancelled: the webhook edge under /ingress/{provider}, the
+// /v1 operator API and /healthz, on one handler that internal/ingress builds.
 //
 // The order is deliberate. Everything that can refuse to start does so before the socket is bound:
 // the database and its preflight, the provider registry, and the hub, which is the one that knows
@@ -35,16 +38,24 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	}
 	defer db.Close()
 
+	// The vault provider credentials are sealed in. It is the local one, under LAWANG_VAULT_KEY,
+	// which config.Load has already refused to go without in production (ADR 16). There is no
+	// backend selector: which of the other two backends ships, and what selecting one would mean
+	// for the key, is the maintainer's open question (ADR 17).
+	v, err := vault.NewLocal(db, vault.LocalOptions{Key: cfg.VaultKey.Bytes()})
+	if err != nil {
+		return err
+	}
+
 	// Every provider this binary serves, known at compile time and never changed afterwards.
 	//
-	// There is none yet, and ClickUp (B11) is written and not registered here. Building one needs
-	// a credential per tenant, which is the vault's (B13), and serving the drain needs a sink per
-	// tenant, which is the operator API's (B14): a registry with ClickUp in it and no vault behind
-	// it would accept deliveries and fail every hydration. Until those land the edge answers 404
-	// to every segment, which is the same answer a scanner gets, and /healthz is what serve is
-	// for. The whole composition exists today in internal/acceptance, which is where M1's
-	// acceptance criteria are demonstrated end to end.
-	reg, err := provider.NewRegistry()
+	// The drain is not wired yet ("lawang worker" is not built), so a delivery accepted here waits
+	// in the outbox until it is: that is what the outbox is for.
+	cu, err := newClickUp(cfg, v, logger)
+	if err != nil {
+		return err
+	}
+	reg, err := provider.NewRegistry(cu)
 	if err != nil {
 		return err
 	}
@@ -52,7 +63,11 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	handler, err := newHandler(reg, h, cfg.PublicBaseURL, logger)
+	ops, err := operator.New(operator.Options{DB: db, Registry: reg, Vault: v, Logger: logger})
+	if err != nil {
+		return err
+	}
+	handler, err := newHandler(reg, h, cfg.PublicBaseURL, logger, ops.Routes())
 	if err != nil {
 		return err
 	}
@@ -65,6 +80,36 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	return serveOn(ctx, ln, handler, logger)
 }
 
+// warnInsecureProviderAPIs logs, once at start, that LAWANG_INSECURE_PROVIDER_APIS is set. It is
+// loud on purpose: it is the only trace an operator gets that every tenant's ClickUp token may be
+// travelling in the clear. The URL is logged too; config holds it to an origin, so it carries no
+// credential.
+func warnInsecureProviderAPIs(cfg config.Config, logger *slog.Logger) {
+	if cfg.InsecureProviderAPIs {
+		logger.Warn("LAWANG_INSECURE_PROVIDER_APIS is true: a provider API URL may be plain http, and tenants' tokens are sent over it unencrypted",
+			"clickup_api_url", cfg.ClickUpAPIURL)
+	}
+}
+
+// newClickUp is the ClickUp provider serve registers. It hydrates with each tenant's token from
+// the vault, calls the API at LAWANG_CLICKUP_API_URL, and registers its webhooks at
+// LAWANG_PUBLIC_BASE_URL followed by /ingress/clickup; with no public URL configured it still
+// accepts deliveries for the subscriptions that exist, and refuses to register new ones rather
+// than guess the URL. It is also where the insecure switch is announced, so that the test of this
+// wiring sees the warning too.
+func newClickUp(cfg config.Config, v vault.Vault, logger *slog.Logger) (*clickup.Provider, error) {
+	warnInsecureProviderAPIs(cfg, logger)
+	endpoint := ""
+	if cfg.PublicBaseURL != "" {
+		endpoint = cfg.PublicBaseURL + "/ingress/" + clickup.Key
+	}
+	return clickup.New(clickup.Options{
+		Tokens:          clickup.VaultTokens(v),
+		BaseURL:         cfg.ClickUpAPIURL,
+		WebhookEndpoint: endpoint,
+	})
+}
+
 // newHandler is the whole routing table of the serve role.
 //
 // Every route goes to ingress.New, and what it returns is what the server serves. There is no mux
@@ -74,15 +119,16 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 // a forgery. One of the two depends on the routing table rather than on the request, so only the
 // package that builds the table can take it away (architecture 3.1). For the same reason a route
 // is never a sub-mux: ingress.New cannot see inside a handler, and a nested mux brings the
-// trailing-slash redirect straight back. The /v1 operator API (B14) is therefore one Route per
-// endpoint.
-func newHandler(reg *provider.Registry, h ingress.Hub, publicBaseURL string, logger *slog.Logger) (http.Handler, error) {
+// trailing-slash redirect straight back. The /v1 operator API is therefore one Route per
+// endpoint, which internal/operator hands over as api.
+func newHandler(reg *provider.Registry, h ingress.Hub, publicBaseURL string, logger *slog.Logger, api []ingress.Route) (http.Handler, error) {
+	routes := []ingress.Route{
+		{Method: http.MethodGet, Path: "/healthz", Handler: http.HandlerFunc(healthz)},
+	}
 	return ingress.New(reg, h, ingress.Options{
 		PublicBaseURL: publicBaseURL,
 		Logger:        logger,
-		Routes: []ingress.Route{
-			{Method: http.MethodGet, Path: "/healthz", Handler: http.HandlerFunc(healthz)},
-		},
+		Routes:        append(routes, api...),
 	})
 }
 
