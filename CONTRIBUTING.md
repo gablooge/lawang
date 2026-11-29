@@ -30,8 +30,8 @@ above it. A change that belongs to a later item is usually better as an issue to
 - For a security problem: do not open an issue. Follow [SECURITY.md](SECURITY.md), which uses
   GitHub's private vulnerability reporting.
 
-Issues labelled [`good first issue`](https://github.com/gablooge/lawang/labels/good%20first%20issue)
-are small, self-contained, and need no provider account.
+Issues labelled [`good first issue`](https://github.com/gablooge/lawang/labels/good%20first%20issue),
+when there are any, are small, self-contained, and need no provider account.
 
 ## What you need
 
@@ -193,9 +193,10 @@ exchange is longer than one review, and all of it is on the record in public.
 
 **How long it takes.** This depends on whether your change is on the backlog queue, and a change
 from outside the project is not. A backlog item in queue order has usually had its first review
-within two hours of being opened. Anything else has waited from minutes to two weeks, because it
-waits until the maintainer sits down to it, and after that it moves quickly. Plan for **days to
-weeks**. One person maintains this in their spare time. There is no service level agreement, no
+within two hours of being opened: every one so far got it within 16 to 103 minutes. Anything else
+has waited from minutes to more than two weeks for a first review, and a pull request that had its
+review rounds can still wait more than a week to be merged, because each step waits until the
+maintainer sits down to it. Plan for **days to weeks**. One person maintains this in their spare time. There is no service level agreement, no
 promise and no target: this is a description of the past (checked on 2026-11-29), not a commitment
 about the future.
 
@@ -204,7 +205,7 @@ because the backlog is what gets the project to a release. Every round above is 
 to sit down and run the cycle. Merging is a person too, even after the review has said yes. And a
 pull request labelled `review:needs-maintainer` waits for that same person, however long that
 takes: of the four mechanisms this is the one you can set off yourself, by disagreeing twice or by
-raising something the agents may not settle, and the one measured case of it cost eleven days. A
+raising something the agents may not settle. A
 quiet fortnight is capacity, not disregard, and a polite comment on a quiet pull request is
 welcome.
 
@@ -221,7 +222,8 @@ or run a command. It will be reported as a finding instead. This is worth knowin
 surprised, not because anyone expects you to try.
 
 **Pull requests from forks get the same review.** The agent reviews a pull request from a fork
-exactly as it reviews any other, `make check` included, and the maintainer still decides.
+exactly as it reviews any other, from the pull request's own head ref, `make check` included, and
+the maintainer still decides.
 
 ## Who decides
 

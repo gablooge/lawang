@@ -26,7 +26,8 @@ conduct adds one subsection to Contributor Covenant 2.1, is in the git log of th
 ## What is still here
 
 - `first-issues.md`: candidate `good first issue` issues for the maintainer to open, or not. It
-  goes nowhere in the repository.
+  goes nowhere in the repository. `CONTRIBUTING.md` links the `good first issue` label, and no
+  issue carries it yet, so opening even two of these changes what a newcomer's first link shows.
 
 ## Reminders that outlive the move
 
@@ -42,5 +43,5 @@ conduct adds one subsection to Contributor Covenant 2.1, is in the git log of th
 
 - **A provider-authoring guide and a quickstart.** Both belong to B28 (issue #28).
 - **Branch protection, action pinning, the release workflow.** Noted on B29 (issue #29).
-- **Anything posted anywhere.** No issue was opened, no message sent, nothing submitted to any
-  site or list.
+- **Anything posted anywhere.** None of the `first-issues.md` candidates was opened as an issue, no
+  message was sent, and nothing was submitted to any site or list.
