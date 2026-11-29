@@ -2,7 +2,11 @@
 # nothing but Docker installed.
 #
 #   make compose-env      once: writes .env with fresh passwords and a fresh vault key
-#   make compose-up       builds the image and starts the stack, waiting until it is up
+#   make compose-up       builds the image and starts the stack. It waits for Postgres to be
+#                         healthy and for migrate to finish, and for serve only to be running:
+#                         serve has no healthcheck (the image has no shell or HTTP client to run
+#                         one), and it binds its port a moment later, after the database
+#                         preflight. Retry the first request (deploy/compose/smoke.sh does).
 #   make compose-down     stops it; the database volume is kept
 #
 # No secret is written in this file. Every one of them is a variable that compose refuses to
@@ -62,7 +66,10 @@ x-lawang: &lawang
 
 services:
   postgres:
-    image: postgres:17-alpine
+    # A minor version, so that a rebuild does not move Postgres under a reviewed stack.
+    # internal/testdb runs the tests on postgres:17-alpine, the same major version; 16 is the
+    # documented minimum (migrations/bootstrap/roles.sql).
+    image: postgres:17.12-alpine
     environment:
       # The superuser is "postgres" and never "lawang": the service refuses to start as a
       # superuser, and the bootstrap creates "lawang" as an ordinary role.

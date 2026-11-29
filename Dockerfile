@@ -13,6 +13,11 @@
 # links into "make build"; a build without it reports "dev", which is what appversion says about a
 # binary with no release version and no VCS revision.
 
+# The Go toolchain. go.mod's "go 1.26.0" is the oldest Go the module builds with, and what CI
+# tests on (setup-go reads go-version-file). The image is built with the newest patch release of
+# that same minor version on purpose: a patch release carries security fixes and no language
+# change, and the image is what ships. The minor version has to match go.mod's, and
+# make compose-smoke fails when it does not, so raising one without the other is caught.
 ARG GO_VERSION=1.26.11
 
 FROM golang:${GO_VERSION}-alpine AS build
@@ -34,7 +39,12 @@ RUN CGO_ENABLED=0 go build -trimpath \
       -ldflags "-s -w -X github.com/gablooge/lawang/internal/appversion.Version=${VERSION}" \
       -o /out/lawang ./cmd/lawang
 
-FROM gcr.io/distroless/static-debian12:nonroot
+# Pinned by digest, because the ":nonroot" tag has no version and moves whenever distroless
+# rebuilds: without the digest two builds of one commit could get different bases, and whatever
+# is pushed to the tag would go straight into the image. To move to a newer base:
+#   docker buildx imagetools inspect gcr.io/distroless/static-debian12:nonroot
+# and replace the digest below with the "Digest:" line it prints (the index, not a platform).
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 COPY --from=build /out/lawang /lawang
 

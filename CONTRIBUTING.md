@@ -91,10 +91,20 @@ make compose-down    # stops it and keeps the database
   8080 is taken (the tunnel forwards to 8080). The database is not published at all, so it never
   collides with a Postgres already on the machine; `docker compose exec postgres psql -U postgres
   -d lawang` opens a shell on it.
+- **Readiness.** `compose-up` waits for Postgres to be healthy and for `migrate` to finish, but
+  for `serve` only until the process runs: the image has no shell or HTTP client for a
+  healthcheck, and serve binds a moment later, after its database preflight. Retry the first
+  request.
 - **`make compose-smoke`** starts a throwaway copy under its own project name, ports, image tag
-  and secrets, checks the image (version, non-root user, static binary), the refusals, the
-  migrations, `/healthz` and the fake API, and removes it again. It is not part of `make check`,
-  because it builds an image.
+  and secrets, and removes it again. It checks:
+  - the image: its version, a non-root user, a static binary, and the Go minor version
+    `go.mod` names;
+  - the refusals and the migrations;
+  - `/healthz`;
+  - the fake API, including near-miss paths;
+  - the hardening of the containers that ran: read-only, no capabilities, no-new-privileges.
+
+  It is not part of `make check`, because it builds an image.
 - **`make image`** builds `lawang:dev` alone: `docker run --rm lawang:dev version` prints the
   same version `make build` stamps.
 

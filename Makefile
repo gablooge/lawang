@@ -39,9 +39,11 @@ image:
 
 # The local stack (compose.yaml). compose-env writes .env with fresh passwords and a fresh vault
 # key the first time, and leaves an existing one alone, because the database volume was set up
-# with it. compose-up builds the image and waits until Postgres is healthy, the migrations have
-# run and serve is up. compose-down keeps the volume; "docker compose down --volumes" and
-# removing .env start over.
+# with it. compose-up builds the image and waits until Postgres is healthy and the migrations have
+# run. For serve it waits only until the process is running, not until it listens: serve has no
+# healthcheck, because the image has no shell or HTTP client to run one, and it binds after its
+# database preflight, so the first request may need a retry. compose-down keeps the volume;
+# "docker compose down --volumes" and removing .env start over.
 compose-env:
 	@if [ -e .env ]; then echo "compose-env: keeping the existing .env"; else sh deploy/compose/gen-env.sh .env; fi
 

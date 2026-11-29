@@ -49,6 +49,15 @@ pass() {
 	echo "smoke: ok: $*"
 }
 
+# 0. The image's Go is the minor version go.mod names. The Dockerfile takes the newest patch of it
+# on purpose (its comment says why); a different minor would build the image with a toolchain the
+# tests never ran on.
+want=$(sed -n 's/^go \([0-9]*\.[0-9]*\).*/\1/p' "$root/go.mod")
+have=$(sed -n 's/^ARG GO_VERSION=\([0-9]*\.[0-9]*\).*/\1/p' "$root/Dockerfile")
+[ -n "$want" ] && [ "$have" = "$want" ] ||
+	fail "the Dockerfile builds with Go ${have:-?} and go.mod names Go ${want:-?}"
+pass "the Dockerfile's Go ($have) is go.mod's minor version"
+
 # 1. Without the generated secrets compose refuses to start, and says which variable is missing.
 : >"$envfile"
 if out=$(dc config --quiet 2>&1); then
@@ -162,14 +171,44 @@ case $(probe "http://fake-clickup:8080$task") in
 *"HTTP/1.1 401"*) ;;
 *) fail "the fake ClickUp API answered a request with no Authorization header" ;;
 esac
-case $(probe --header "$auth" "http://fake-clickup:8080/api/v2/task/0000") in
-*"HTTP/1.1 404"*) ;;
-*) fail "the fake ClickUp API answered a task the fixtures do not have" ;;
-esac
+# Near misses as well as another task: fakeClickUp in the acceptance harness switches on the exact
+# path, so a provider that built a wrong path with the right prefix must not be shown hydrating.
+for path in /api/v2/task/0000 /api/v2/task/86a1b2x /api/v2/task/86a1b2/ \
+	/api/v2/task/86a1b2/attachment /api/v2/task/86a1b2/comment/x /api/v2/task/86a1b2/commentx \
+	/api/v2/task /api/v2/task/; do
+	case $(probe --header "$auth" "http://fake-clickup:8080$path") in
+	*"HTTP/1.1 404"*) ;;
+	*) fail "the fake ClickUp API did not answer 404 for $path" ;;
+	esac
+done
 case $(probe --header "$auth" --post-data '{}' "http://fake-clickup:8080$task") in
 *"HTTP/1.1 405"*) ;;
 *) fail "the fake ClickUp API answered a POST" ;;
 esac
-pass "the fake ClickUp API answers the fixtures and refuses no token (401), another task (404) and a POST (405)"
+pass "the fake ClickUp API answers the fixtures and refuses no token (401), another task or a near-miss path (404) and a POST (405)"
+
+# 9. The hardening compose.yaml claims, on the containers that actually ran: a read-only root, every
+# capability dropped, no way to gain privileges, and for the Lawang services the uid 65532.
+hardened() {
+	service=$1
+	id=$(dc ps --all --quiet "$service")
+	[ -n "$id" ] || fail "there is no $service container to inspect"
+	[ "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$id")" = true ] ||
+		fail "the $service container's root filesystem is writable"
+	[ "$(docker inspect --format '{{join .HostConfig.CapDrop ","}}' "$id")" = ALL ] ||
+		fail "the $service container does not drop every capability"
+	case ,$(docker inspect --format '{{join .HostConfig.SecurityOpt ","}}' "$id"), in
+	*,no-new-privileges:true,* | *,no-new-privileges,*) ;;
+	*) fail "the $service container can gain privileges (no no-new-privileges)" ;;
+	esac
+}
+for service in migrate serve fake-clickup; do
+	hardened "$service"
+done
+for service in migrate serve; do
+	cu=$(docker inspect --format '{{.Config.User}}' "$(dc ps --all --quiet "$service")")
+	[ "$cu" = "65532:65532" ] || fail "the $service container runs as '$cu', not 65532:65532"
+done
+pass "migrate, serve and fake-clickup run read-only, with no capabilities and no-new-privileges, and migrate and serve as 65532"
 
 echo "smoke: all checks passed"

@@ -8,7 +8,9 @@
 # and the quoted heredoc below is the script psql reads, not a shell string with the value in it.
 # :'pw' quotes the value as an SQL literal. The statement does reach the server as text, so a
 # server started with log_statement=ddl or all would log it; this stack's server logs no
-# statements. Interactively, use psql's "\password lawang" instead, which hashes the password on
+# statements. A statement that fails is logged with its text too (log_min_error_statement is
+# "error" by default), so the session raises that threshold to panic first, and an ALTER ROLE that
+# errors cannot write the password into the server log either. Interactively, use psql's "\password lawang" instead, which hashes the password on
 # the client.
 set -e
 
@@ -21,5 +23,6 @@ fi
 psql -v ON_ERROR_STOP=1 --no-psqlrc --no-password \
 	--username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'SQL'
 \set pw `cat /run/secrets/lawang_db_password`
+SET log_min_error_statement = panic;
 ALTER ROLE lawang PASSWORD :'pw';
 SQL
