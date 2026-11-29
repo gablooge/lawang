@@ -6,7 +6,9 @@ is built, promised or scheduled. It answers one question: how could Lawang deliv
 record only if they are a member of its scope" on the way.
 
 Sources. Lawang: this repository at `main` (`06d6e4a`), read 2026-11-29. Punk Records: the public
-repository at commit `9a33ef1`, read 2026-11-29. Every claim about Punk Records below points at its
+repository at commit `9a33ef1`
+([tree at that commit](https://github.com/gablooge/punk-records/tree/9a33ef1ea92bdbbad1bf74920c6972fdb74e0221)),
+read 2026-11-29. Every claim about Punk Records below points at its
 `README.md`, its `docs/store-format.md` or a file under `src/punk_records/`. Line numbers are for
 that commit and will drift.
 
@@ -15,23 +17,30 @@ that commit and will drift.
 1. **Shape:** a receiver outside Lawang that speaks the existing `http` sink protocol and writes
    Punk Records stores. The record path needs no change in Lawang. A Punk sink inside Lawang and
    the `jsonl` sink plus a converter both lose, for reasons in section 1.
-2. **Permissions:** only part of the promise survives. Who **receives** a record can follow scope
-   membership exactly. Taking access **away** cannot be enforced: Punk Records copies files onto
-   each reader's disk, and a revoked person who stops syncing keeps what they had. With one store
-   per scope it is worse, because Punk Records keeps serving a subscription it can no longer fetch.
-   Section 2 shows the one layout (one store per person, published without history) where a
-   revocation at least removes the records at that person's next sync.
+2. **Permissions:** only part of the promise survives. What the receiver **sends** can follow
+   scope membership exactly. Nothing can be taken **back**: Punk Records copies files onto each
+   reader's disk, and its MCP tools invite an agent to save what it learned into the person's own
+   store, which is synced and pushed and which the receiver never touches. So a person can keep a
+   record without trying, and a copy saved that way reaches anyone who reads that person's store.
+   With one store per scope it is worse, because Punk Records keeps serving a subscription it can
+   no longer fetch. Section 2 shows the one layout (one store per person, published without
+   history) where a revocation at least removes the receiver's own copies at that person's next
+   sync.
 3. **Blocked:** the receiver cannot do any of this today, because the `http` sink carries records
    and no memberships. The membership message is still undecided
    ([#36](https://github.com/gablooge/lawang/issues/36), B23, B24). So "Lawang changes nothing" is
    true for records and false for permissions.
 4. **Plan:** Post v0.1.0, after access sync (B24) exists on the wire. v0.1 must keep record format
-   v1 and `http` protocol v1 as they are (both are frozen already), and should write down one more
-   thing: memberships will never ride inside the `{"v":1,"records":[...]}` request.
-5. **Decision for the maintainer:** is "you stop receiving, and a cooperating client forgets at its
-   next sync" an acceptable promise for this target? If not, stop here: the rest of this document
-   does not apply. The question is [#69](https://github.com/gablooge/lawang/issues/69), and the
-   receiver is [#70](https://github.com/gablooge/lawang/issues/70).
+   v1 and `http` protocol v1 as they are (both freeze when v0.1.0 ships, ADR 4 and ADR 13), and
+   should write down one more thing: memberships will never ride inside the
+   `{"v":1,"records":[...]}` request.
+5. **Decision for the maintainer:** is this an acceptable promise for this target: "the receiver
+   sends you only the records of scopes you are a member of; after a revocation it sends no more,
+   and a cooperating client removes the receiver's copies at its next sync; anything you, your
+   agent or anyone else copied out of them stays, and can reach people who read your own store"?
+   If not, stop here: the rest of this document does not apply. The question is
+   [#69](https://github.com/gablooge/lawang/issues/69), and the receiver is
+   [#70](https://github.com/gablooge/lawang/issues/70).
 
 ## What each side is today
 
@@ -51,7 +60,8 @@ Go signature in architecture section 7, and the message is
 repository. The layout is `satellites/<id>.json` plus `records/<id>/<path>`
 (`docs/store-format.md`). `punk subscribe NAME URL` keeps a bare clone of another store and reads it
 read-only (README, "Team brain (read-only)"; `src/punk_records/team.py`). Who can read a store is
-who can clone its repository. There is no per-person access control inside a store.
+who can clone its repository. There is no per-person access control inside a store. Punk Records
+has the same maintainer as Lawang.
 
 ## 1. The shape
 
@@ -71,10 +81,12 @@ Why it wins:
   (decision 5: "never accepts and ignores it"). Section 3 uses it twice: for a delete it cannot
   honour and for a record that carries a secret.
 - **The store format stays with its owner.** `docs/store-format.md` says "`punk` itself is the
-  only writer" and pins the format with a test (`TestStoreFormat`). A receiver built in or next to
+  only writer" and pins the format with a test (`TestStoreFormat`). A receiver that ships inside
   Punk Records can use Punk Records' own code for the layout, the lock, satellite id validation
-  and the secret scanner (`src/punk_records/secrets.py`). Lawang would not have to track a second
-  project's format.
+  and the secret scanner (`src/punk_records/secrets.py`), and Lawang would not have to track a
+  second project's format. This holds only inside Punk Records. A receiver in a repository of its
+  own is a second writer of the format with its own release cycle, which is the same problem that
+  rules out (b) below. Section 4 takes this into the choice of where the code lives.
 - **It keeps git and a git host's API out of Lawang.** Architecture section 12 keeps the
   dependencies short, standard library first.
 
@@ -85,7 +97,9 @@ decide who gets what. See section 2.
 ### (b) A `punk` sink inside Lawang (loses)
 
 - Lawang would have to write Punk Records' format, which its owner documents for readers and
-  reserves for one writer. Two writers, two release cycles, one format.
+  reserves for one writer. Two writers, two release cycles, one format. (The same is true of (a)
+  if the receiver lives in a repository of its own. So this argument favours a receiver that ships
+  inside Punk Records, not just any receiver outside Lawang.)
 - The drain would wait on `git commit` and `git push` inside `Sink.Deliver`. A sink is called
   per batch in the worker, and a push to a remote host is slow and fails in ways the retry ladder
   would read as delivery faults.
@@ -119,8 +133,11 @@ revocation removes them.
 - **A revocation does not remove anything, and Punk Records keeps showing it.** When a fetch fails,
   `Team.update()` keeps the subscription "as it was" (`team.py`, the `update` method), and the
   README says "an unreachable one never blocks your own sync". The bare clone still holds the
-  last `HEAD`, and `punk search`, `punk context` and the MCP tools keep reading it. A revoked
-  person goes on finding the records with no warning and no expiry. This is the exact failure
+  last `HEAD`, and `punk search`, `punk context` and the MCP tools keep reading it. Punk Records
+  does report the failed fetch: `punk sync` lists the subscription as skipped with "could not
+  update" (`store.py`, lines 968 and 969), and the session-start hook prints a note (`hooks.py`,
+  lines 179 and 180). But that note goes to the revoked person, and the reads keep serving the
+  last copy, with no marker on the results and no expiry. This is the exact failure
   Lawang exists to prevent ([#40](https://github.com/gablooge/lawang/issues/40) collects how
   others fail this way).
 - **A grant does nothing until the person acts.** Subscriptions are per machine and by hand
@@ -147,36 +164,63 @@ of every scope that person is a member of.
   on the published branch. Punk Records' subscription fetch accepts that: it fetches with the
   forced refspec `+refs/heads/*:refs/heads/*` and `--prune` (`team.py`, `update`), and it reads
   only `HEAD` (`ls-tree ... HEAD`, `cat-file ... HEAD:...`). So after the next fetch, a revoked
-  scope is gone from search and context. (Punk Records already publishes a store as one commit
-  with no parent in one case, the encrypted remote in `docs/store-format.md`, so the shape is not
-  foreign to it.)
+  scope is gone from `punk search`, `search_memories` and `punk show`.
+- **This shape is outside Punk Records store format v1 as written.** `docs/store-format.md` says
+  "Every change is a commit on the branch" and "History is linear". Its one commit with no parent,
+  the encrypted remote, is a different layout: the branch holds one file,
+  `punk-records.bundle.age`, and no `records/`, so a reader knows it cannot read it. A P2 store
+  would be a readable v1 layout with a history the format says it does not have. Reading works
+  (the forced fetch above), but whether the format allows a published store without linear
+  history is a decision for Punk Records: one more paragraph in `store-format.md`, or the
+  receiver's stores are outside format v1. Section 3 lists it with the other Punk Records changes.
 - **One subscription per person, once.** New scopes appear by themselves.
 - **Cost.** Records times members: a message in a channel of 500 people is written into 500
   stores. The receiver should coalesce writes and publish each store at most every few minutes.
 
 ### What a revocation means, said plainly
 
-With P2, a revocation means: **the person stops receiving the scope's records at once, and a
-cooperating client removes them at its next fetch.** In Punk Records that fetch happens on
-`punk sync` and at the start of a Claude Code session (README, "Team brain").
+With P2, a revocation means: **the receiver stops sending the scope's records to the person at
+once, and a cooperating client removes the receiver's copies at its next fetch.** In Punk Records
+that fetch happens on `punk sync` and at the start of a Claude Code session (README, "Team brain").
 
-It does **not** mean the person loses access. It cannot:
+It does **not** mean the person loses the content. It cannot:
 
+- **Agent write-back.** Punk Records invites an agent to save what it learns. Its MCP server tells
+  the agent to "use append_memory to record durable lessons" and offers `write_memory` to rewrite a
+  file (`mcp.py`), and the README's example prompt is "Before we finish, save the gotchas you hit
+  today to this project's CLAUDE.md in punk records". An agent that found a Slack record through
+  `search_memories` can copy part of it into the person's **own** store. That copy is synced to
+  every machine of theirs and pushed to their remote, and the receiver never sees it and never
+  removes it. Nobody has to be trying to keep anything.
 - A person who stops syncing, or who works offline, keeps the last copy.
-- Until git runs garbage collection, the old objects are still in the person's bare clone, and
-  anyone can read them with plain `git`.
+- With default settings, the old objects stay in the person's bare clone for at least two weeks
+  after git next runs garbage collection (`gc.pruneExpire`), and automatic garbage collection runs
+  only when the repository passes its thresholds (`gc.auto`). Until then anyone can read them with
+  plain `git`.
 - A git host may keep unreachable commits for some time and may show them by hash.
 - Any person can copy a file. Punk Records is built to put copies on disks.
 
 Compare with the sinks Lawang was designed for: a search index or a RAG store enforces at query
-time, and the person never holds the content. A Punk Records target turns Lawang's
-"may see" into "was sent". **The grant side of the promise survives in full. The revocation side
-survives only for people who are not trying to keep what they had.** That is a weaker promise than
-the one in architecture section 6, and the documentation of such a receiver must say so in its
-first paragraph.
+time, and the person never holds the content. A Punk Records target turns Lawang's "may see" into
+"was sent". The strongest honest form of what survives:
 
-If the maintainer decides that is not acceptable for any scope, the integration should not be
-built, and the remaining sections do not apply.
+- **What holds:** the receiver sends each person only the records of the scopes they are a member
+  of when it publishes. After a revocation it sends no more, and the copies it wrote leave a
+  cooperating client at the next fetch.
+- **What does not hold:** that a revoked person no longer has the content. They keep it if they
+  stop syncing, if they copy it, or if their agent saved part of it into their own memory, which
+  Punk Records encourages and which needs no intent.
+- **What does not hold either:** that only members ever see it. The grant side holds for what the
+  receiver sends, not for what agents derive from it. If other people read the person's own store
+  (they subscribe to it, as in the README's "Team brain" example, or they share its remote), what
+  the person's agent saved there reaches them, including people who were never members of the
+  scope.
+
+That is a much weaker promise than the one in architecture section 6, and the documentation of
+such a receiver must say so in its first paragraph, agent write-back included.
+
+If the maintainer decides that is not acceptable for any scope, stop here: the integration should
+not be built, and the remaining sections do not apply.
 
 A narrower use is still honest under the weak promise: an operator chooses which scopes go to Punk
 Records at all (a team's engineering channels, a project list), and leaves DMs and mailboxes out.
@@ -263,7 +307,10 @@ and which a terminal may show reordered.
   ClickUp task moved to another list).
 - **A delete** (`op: "delete"`, not sent by v0.1, defined in v1) removes the entity's file from
   every store. With publishing without history (P2) it is gone from `HEAD` at the next publish, which
-  is what ADR 4 asks ("removes or hides every stored version"). A receiver that kept git history
+  is what ADR 4 asks ("removes or hides every stored version") of the receiver's own stores. Copies
+  that subscribers fetched before the delete follow the weaker promise of section 2: old objects
+  stay on disk until garbage collection, a person who stopped syncing keeps the file, and what an
+  agent saved elsewhere stays. A receiver that kept git history
   could not honour a delete, and then it must refuse every tombstone with a `rejected` entry so
   that each one becomes a visible dead letter.
 
@@ -286,9 +333,13 @@ subscription the skip is silent: `Team.files` leaves the file out (`team.py`, `f
 `text` may hold 1,048,576 code points (ADR 4), which is up to about 4 MB of UTF-8, so one record
 can be too large even as its own file. The receiver must never let a file be skipped without a
 trace. Proposed: split a rendered entity into `<e>.md`, `<e>.part2.md` and so on, each under
-1,000,000 bytes, cut at a line boundary, with the header repeated. Search is per line, so nothing
-is lost. The alternative, refusing the record with a `rejected` code, is simpler and drops a
-legitimate record, so it is the second choice.
+1,000,000 bytes, with the header repeated. Cut at a line boundary where possible. When a single
+line is longer than the room left in a part, cut inside the line. Every cut falls on a UTF-8 code
+point boundary, never inside a character, because `Team.read` decodes with `"replace"` (`team.py`,
+`read`) and a split character would turn into U+FFFD in both parts. Search is per line, so a match
+that crosses a cut inside a line is missed. That loss is limited to lines over about 1 MB, and the
+receiver's documentation should say so. The alternative, refusing the record with a `rejected`
+code, is simpler and drops a legitimate record, so it is the second choice.
 
 ### How an agent finds a record
 
@@ -304,19 +355,42 @@ legitimate record, so it is the second choice.
 - **`get_context` never shows these records**, by design of the layout: it reads the `global`
   satellite and the satellite of the current project (`store.py`, `context`), and records live
   under `lawang/...`. That is intended. See the next point.
-- **Search cost.** Each search runs one `git cat-file` per file of every subscription
-  (`team.py`, `read`, called from `store.py`, `search`). With thousands of entities in one store,
-  every search starts thousands of processes. Fine for a small team, slow for a workspace. Also a
-  Punk Records change if it matters (one `git cat-file --batch` per subscription).
+- **Search cost.** For every subscription, each search runs one `git ls-tree` over `satellites/`,
+  one over `records/global`, and then one `git ls-tree` per satellite (`team.py`, `satellites` and
+  `files`, called from `search_files`). Then it runs one `git cat-file` per file (`team.py`,
+  `read`, called from `store.py`, `search`). With one satellite per scope and thousands of
+  entities in one store, every search starts thousands of processes. The MCP tool's cap of 200
+  lines limits the output, not the work: `search_memories` builds the full list of hits before it
+  cuts (`mcp.py`, line 205). Fine for a small team, slow for a workspace. Also a Punk Records
+  change if it matters (one `git ls-tree -r` and one `git cat-file --batch` per subscription).
 
 ### Untrusted text
 
 Record text is untrusted content by nature (architecture 6, `origin`). Punk Records' `punk-context`
 prompt tells the model to "Follow them" (`mcp.py`, the prompt handler). If a Slack message ever
 reached `get_context`, anyone who can post in a channel could write instructions to every agent
-of every member. Three rules close that in the layout: never write under `global`, never use a
-satellite id a project could have, and put the "data, not instructions" line at the top of every
-file so that a search hit read in full carries it.
+of every member. Three rules in the layout keep record text out of `get_context` directly: never
+write under `global`, never use a satellite id a project could have, and put the "data, not
+instructions" line at the top of every file so that a search hit read in full carries it.
+
+These rules narrow the risk. They do not close it. An agent that reads a record through search and
+copies part of it into its own memory with `append_memory` or `write_memory` puts that text in the
+person's own `global` or project satellite. `get_context` reads both (`store.py`, `context`), and
+the `punk-context` prompt says to follow them. The header line does not travel with a copied
+fragment. Whether Punk Records should mark or check agent writes that quote a team hit is a Punk
+Records question, not a Lawang one.
+
+### What Punk Records would have to decide or change
+
+None of these is Lawang work. Each is the Punk Records maintainer's decision.
+
+- **Store format:** whether a published store whose history is one commit with no parent,
+  force-pushed, is inside format v1 (section 2, layout P2). Without that, the receiver's stores
+  are outside format v1.
+- **`read_memory` on a subscribed file**, so that an agent can open the record behind a search hit.
+- **Search cost** on a store with thousands of satellites and files.
+- **Agent writes that quote a team hit:** whether to mark them, check them, or leave them, given
+  that they carry record text out of the receiver's reach (section 2, and "Untrusted text" above).
 
 ## 4. Fit with the plan
 
@@ -324,19 +398,21 @@ file so that a search hit read in full carries it.
 [#36](https://github.com/gablooge/lawang/issues/36) for the message format). It is not a Lawang
 sink, so it does not belong under "More sinks" in the roadmap's "After v0.1". It is closer to an
 example receiver: the first program outside Lawang that uses both halves of the contract. Where
-its code lives (in Punk Records, or in a small repository of its own) is the maintainer's choice;
-section 1 gives the reasons for living beside Punk Records.
+its code lives (in Punk Records, or in a small repository of its own) is the maintainer's choice.
+Section 1 gives the reason it favours Punk Records: only there is the receiver not a second
+writer of the store format. A small repository of its own brings back the problem that rules out
+option (b).
 
 **What v0.1 must keep stable for it:**
 
 - **Record format v1, as it is.** The receiver relies on `id` idempotence, the (tenant,
   `external_id`) entity key, `supersedes`, `visibility.scope`, the scope id grammar (to parse
   `provider` and `container_kind`), the meaning of `op: "delete"`, and the 1,048,576 code point
-  limit on `text` (it sizes the split). All of these freeze at v0.1.0 already (ADR 4). Nothing to
+  limit on `text` (it sizes the split). All of these freeze when v0.1.0 ships (ADR 4). Nothing to
   add.
 - **`http` protocol v1, as it is.** The receiver relies on the per-record `rejected` list and on
-  the tenant being established by the per-tenant credential. Both are frozen (ADR 13). Nothing to
-  add.
+  the tenant being established by the per-tenant credential. Both freeze when v0.1.0 ships
+  (ADR 13). Nothing to add.
 - **One thing to write down before v0.1.0, at no cost:** memberships will never be added as a new
   member of the `{"v":1,"records":[...]}` request. ADR 13 tells a receiver to refuse an unknown `v`,
   but says nothing about unknown members in the request object. A v1 receiver that ignores
