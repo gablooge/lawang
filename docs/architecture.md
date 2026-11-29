@@ -47,7 +47,8 @@ Other subcommands: `migrate`, `operator issue|revoke <tenant>`, `connect <provid
 
 **`lawang worker` is not wired up yet** (as of B10). The drain is a package, `internal/worker`,
 used by its tests and by B12, and the command exits with "not built yet": a drain needs a sink
-per tenant, and that configuration arrives with the vault (B13) and the operator API (B14).
+per tenant, and nothing configures one yet: B14's operator API connects a tenant's providers and
+does not configure its sink.
 This table describes the role the command will have, and everything else in this document
 describes the drain as it is built.
 
@@ -59,8 +60,10 @@ service itself never connects as a superuser), `migrate` once, `serve`, and a fa
 built from the ClickUp fixtures, with every secret generated into an ignored `.env` and none
 written in the file. It runs with `LAWANG_ENV=production`, and every Lawang service shares one
 `LAWANG_VAULT_KEY`, because the local vault is a table and a key, and a credential sealed by one
-process must open in another. The worker and the stub sink join the stack with B14, which is
-what gives a tenant its sink.
+process must open in another. Since B14, `serve` in the stack mounts `/v1` and registers ClickUp,
+against `api.clickup.com` until the stack sets `LAWANG_CLICKUP_API_URL` to the fake (with
+`LAWANG_INSECURE_PROVIDER_APIS=true`, since the fake has no certificate). The worker and the stub
+sink join the stack once a tenant can be given a sink, which is B27's second half.
 
 There is **no message broker**. The only queue is the `outbox` table. Retries and the dead-letter
 queue are row states, not topics, so replaying a dead letter is an `UPDATE`, not a re-publish.
@@ -536,8 +539,9 @@ The `secret` is the webhook verification secret, which is the one credential the
 and is deliberately not a vault entry: the vault is keyed by tenant, and this is the path that does
 not know the tenant yet ([ADR 11](adr/0011-hub-resolution.md)). It is also still in a plain column
 after B13: ADR 11 assigned encrypting it to that item, B13 did not do it, and
-[ADR 16](adr/0016-vault-key-source.md) decision 6 says why, what the plain column costs and which
-item owns it now (B14).
+[ADR 16](adr/0016-vault-key-source.md) decision 6 says why and what the plain column costs. It
+named B14, which declined it ([ADR 17](adr/0017-operator-api.md)); it is tracked as an issue of its
+own.
 
 **A helper-role transaction is cross-tenant until it ends.** Permissive policies are ORed together,
 so once a helper role's policy applies (`TO lawang_worker USING (true)`, for example), binding a

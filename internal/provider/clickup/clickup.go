@@ -99,6 +99,9 @@ type Options struct {
 	// provider.ErrNotConfigured rather than registering a webhook nothing can reach. Hydration
 	// does not need it.
 	WebhookEndpoint string
+	// CleanupTimeout bounds the whole of a failed registration's cleanup. Zero means
+	// DefaultCleanupTimeout.
+	CleanupTimeout time.Duration
 }
 
 // Provider is the ClickUp integration. Build one with New and register it like any other
@@ -107,6 +110,7 @@ type Options struct {
 type Provider struct {
 	api      *api
 	endpoint string
+	cleanup  time.Duration
 }
 
 // New returns a ClickUp provider. It refuses an Options with no Tokens, and a BaseURL that is not
@@ -121,7 +125,14 @@ func New(opts Options) (*Provider, error) {
 	if opts.WebhookEndpoint != "" && !absoluteHTTP(opts.WebhookEndpoint) {
 		return nil, errors.New("clickup: WebhookEndpoint must be an absolute http or https URL with no query, fragment or userinfo")
 	}
-	return &Provider{api: a, endpoint: opts.WebhookEndpoint}, nil
+	if opts.CleanupTimeout < 0 {
+		return nil, errors.New("clickup: CleanupTimeout cannot be negative")
+	}
+	cleanup := opts.CleanupTimeout
+	if cleanup == 0 {
+		cleanup = DefaultCleanupTimeout
+	}
+	return &Provider{api: a, endpoint: opts.WebhookEndpoint, cleanup: cleanup}, nil
 }
 
 // Key is the provider key.

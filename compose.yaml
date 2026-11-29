@@ -21,9 +21,12 @@
 #             a superuser.
 #   migrate   "lawang migrate", once, as the non-superuser role "lawang". It exits 0 when the
 #             schema is current, and serve and the worker wait for that.
-#   serve     the webhook edge and /healthz, on 127.0.0.1 only.
-#   worker    behind the "worker" profile until backlog item B14: the command exits "not built
-#             yet", because a drain needs a sink per tenant and that configuration is B14's.
+#   serve     the webhook edge, the /v1 operator API and /healthz, on 127.0.0.1 only. It registers
+#             ClickUp and calls api.clickup.com; pointing it at fake-clickup takes
+#             LAWANG_CLICKUP_API_URL and LAWANG_INSECURE_PROVIDER_APIS=true, with the registration
+#             endpoints added to the fake (backlog item B27, still open).
+#   worker    behind the "worker" profile: the command still exits "not built yet", because a
+#             drain needs a sink per tenant and nothing configures one yet.
 #   fake-clickup
 #             ClickUp's API as the acceptance suite fakes it, answered from the ClickUp
 #             fixtures, so that hydration needs no ClickUp account. Internal to the stack.
@@ -33,8 +36,8 @@
 # development: a key generated per process (what LAWANG_ENV=development does without one) would
 # give serve and the worker different keys, and a credential one of them sealed could not be read
 # by the other. The stub sink is not a service either. It is the in-process strict sink of
-# internal/sink, and which sink a tenant's records go to is per-tenant configuration, which is
-# B14's.
+# internal/sink, and which sink a tenant's records go to is per-tenant configuration, which nothing
+# provides yet.
 
 name: lawang
 
@@ -126,9 +129,10 @@ services:
   worker:
     <<: *lawang
     command: ["worker"]
-    # Until B14 the command refuses to run, so it is left out of a plain "docker compose up",
-    # which would otherwise report a failed service every time. "--profile worker" starts it and
-    # shows the refusal. B14 removes the profile and sets restart to unless-stopped.
+    # The command still refuses to run, so it is left out of a plain "docker compose up", which
+    # would otherwise report a failed service every time. "--profile worker" starts it and shows
+    # the refusal. The item that wires the worker removes the profile and sets restart to
+    # unless-stopped.
     profiles: [worker]
     depends_on:
       migrate:

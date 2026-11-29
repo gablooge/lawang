@@ -289,6 +289,45 @@ func TestAWaitEndsWithItsContext(t *testing.T) {
 	}
 }
 
+// TestTheCleanupHasOneBoundInTotal. The cleanup runs under the operator API's per-connection lock,
+// so a ClickUp that never answers a DELETE must not hold that lock for one client timeout (30
+// seconds) per webhook. The bound here is 200 ms for the whole cleanup, and the deletes hang until
+// the test ends: Register must come back about when the bound runs out, and say what it left.
+func TestTheCleanupHasOneBoundInTotal(t *testing.T) {
+	t.Parallel()
+	fake := clickuptest.New(regToken, "9001", "9002", "9003")
+	srv := httptest.NewServer(fake)
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop); srv.Close() })
+	p, err := clickup.New(clickup.Options{Tokens: fixedToken(regToken), BaseURL: srv.URL,
+		WebhookEndpoint: regEndpoint, CleanupTimeout: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.OnRequest(func(call string) {
+		if strings.HasPrefix(call, http.MethodDelete+" ") {
+			<-stop // a ClickUp that never answers
+		}
+	})
+	fake.Refuse(http.MethodPost, "/api/v2/team/9003/webhook", http.StatusInternalServerError)
+
+	start := time.Now()
+	_, err = p.Register(context.Background(), testTenant, credential(t, map[string]string{"token": regToken}), nil)
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("Register took %v with every delete hanging, want about the 200 ms bound", took)
+	}
+	if err == nil || !strings.Contains(err.Error(), "2 webhooks this call created could not be removed again") {
+		t.Errorf("err = %v, want it to say both created webhooks were left", err)
+	}
+}
+
+func TestNewRefusesANegativeCleanupTimeout(t *testing.T) {
+	t.Parallel()
+	if _, err := clickup.New(clickup.Options{Tokens: fixedToken("t"), CleanupTimeout: -time.Second}); err == nil {
+		t.Error("New took a negative CleanupTimeout")
+	}
+}
+
 func TestAFailedRegistrationRemovesTheWebhooksItCreated(t *testing.T) {
 	t.Parallel()
 	p, fake := newRegistrar(t, regEndpoint, "9001", "9002")

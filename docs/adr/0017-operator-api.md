@@ -137,7 +137,7 @@ which ClickUp documents for create and for update; an answer without one is refu
 stored, because an empty secret verifies nothing.
 
 A registration that fails part of the way (one request per workspace) deletes the webhooks that
-call created before it returns the error, on a context of its own bounded at 60 seconds for the
+call created before it returns the error, on a context of its own bounded at 60 seconds (`clickup.Options.CleanupTimeout`) for the
 whole cleanup (it runs under the per-connection lock, so a provider that hangs must not hold the
 lock for one timeout per webhook), and says so if it could not. A
 webhook it only updated is left, because its row still records it.

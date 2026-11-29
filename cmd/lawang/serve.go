@@ -51,8 +51,7 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	//
 	// The drain is not wired yet ("lawang worker" is not built), so a delivery accepted here waits
 	// in the outbox until it is: that is what the outbox is for.
-	warnInsecureProviderAPIs(cfg, logger)
-	cu, err := newClickUp(cfg, v)
+	cu, err := newClickUp(cfg, v, logger)
 	if err != nil {
 		return err
 	}
@@ -96,8 +95,10 @@ func warnInsecureProviderAPIs(cfg config.Config, logger *slog.Logger) {
 // the vault, calls the API at LAWANG_CLICKUP_API_URL, and registers its webhooks at
 // LAWANG_PUBLIC_BASE_URL followed by /ingress/clickup; with no public URL configured it still
 // accepts deliveries for the subscriptions that exist, and refuses to register new ones rather
-// than guess the URL.
-func newClickUp(cfg config.Config, v vault.Vault) (*clickup.Provider, error) {
+// than guess the URL. It is also where the insecure switch is announced, so that the test of this
+// wiring sees the warning too.
+func newClickUp(cfg config.Config, v vault.Vault, logger *slog.Logger) (*clickup.Provider, error) {
+	warnInsecureProviderAPIs(cfg, logger)
 	endpoint := ""
 	if cfg.PublicBaseURL != "" {
 		endpoint = cfg.PublicBaseURL + "/ingress/" + clickup.Key

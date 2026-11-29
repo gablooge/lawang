@@ -75,9 +75,9 @@ make compose-down    # stops it and keeps the database
 |---|---|
 | `postgres` | Postgres 17, reachable only inside the stack. Its init hook runs the bootstrap and sets the `lawang` role's password from a secret, once, on an empty volume |
 | `migrate` | `lawang migrate`, once, as the non-superuser role `lawang` |
-| `serve` | the webhook edge and `/healthz`, on `127.0.0.1:8080` |
+| `serve` | the webhook edge, the `/v1` operator API and `/healthz`, on `127.0.0.1:8080`. It registers ClickUp against `api.clickup.com` unless `LAWANG_CLICKUP_API_URL` says otherwise |
 | `fake-clickup` | ClickUp's API as the acceptance suite fakes it, from the ClickUp fixtures, reachable only inside the stack at `http://fake-clickup:8080` |
-| `worker` | behind `--profile worker` until the operator API (B14) gives each tenant a sink: the command still answers "not built yet" |
+| `worker` | behind `--profile worker`: the command still answers "not built yet", because nothing configures a sink per tenant yet |
 
 - **Secrets.** `make compose-env` (which `compose-up` runs) writes `.env` with two database
   passwords and a vault key, owner-only, and never overwrites it, because the database volume was
@@ -100,7 +100,7 @@ make compose-down    # stops it and keeps the database
   - the image: its version, a non-root user, a static binary, and the Go minor version
     `go.mod` names;
   - the refusals and the migrations;
-  - `/healthz`;
+  - `/healthz`, and that `/v1` asks for an operator credential;
   - the fake API, including near-miss paths;
   - the hardening of the containers that ran: read-only, no capabilities, no-new-privileges.
 

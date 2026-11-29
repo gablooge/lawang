@@ -19,10 +19,10 @@ import (
 // clickup" stores.
 const TokenField = "token"
 
-// cleanupTimeout bounds the whole of a failed registration's cleanup. At the rate limiter's pace,
+// DefaultCleanupTimeout bounds the whole of a failed registration's cleanup. At the rate limiter's pace,
 // an empty bucket refills one token every 0.6 seconds, so a minute deletes about 100 webhooks,
 // which is maxTeams.
-const cleanupTimeout = 60 * time.Second
+const DefaultCleanupTimeout = 60 * time.Second
 
 // maxTeams bounds how many workspaces one token may cover. A ClickUp account is in a handful of
 // workspaces; an answer naming more is not one this registrar will create webhooks for one by one.
@@ -125,7 +125,7 @@ func (p *Provider) Register(ctx context.Context, t tenancy.ID, cred provider.Cre
 		// One bound for the whole cleanup and not only for each delete, because it runs under the
 		// operator API's per-connection lock: a ClickUp that hangs must not hold that lock for
 		// one timeout per webhook. A delete the bound cuts off is counted as left, and said.
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.cleanup)
 		defer cancel()
 		for _, id := range created {
 			// Every one is tried, on the cleanup's own context: the caller's may be what ran out.

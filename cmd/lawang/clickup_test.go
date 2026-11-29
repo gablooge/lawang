@@ -45,9 +45,14 @@ func TestServesClickUpUsesTheConfiguredAPIAndPublicURL(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	cfg := config.Config{ClickUpAPIURL: srv.URL, InsecureProviderAPIs: true, PublicBaseURL: "https://lawang.example.test"}
-	cu, err := newClickUp(cfg, nil)
+	var logs bytes.Buffer
+	cu, err := newClickUp(cfg, nil, slog.New(slog.NewJSONHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
+	}
+	// serve builds ClickUp through this function, so the switch being on is announced here.
+	if !strings.Contains(logs.String(), `"level":"WARN"`) || !strings.Contains(logs.String(), "LAWANG_INSECURE_PROVIDER_APIS") {
+		t.Errorf("building serve's ClickUp with the insecure switch on logged %q, want the WARN", logs.String())
 	}
 	cred, err := vault.NewCredential(map[string]string{clickup.TokenField: "pk_serve_wiring"})
 	if err != nil {
