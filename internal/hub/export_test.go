@@ -14,3 +14,6 @@ const RefusedTypeName = refusedTypeName
 // Retryable is retryable, for the test of the one error shape no integration test can produce on
 // demand: a statement the server cancelled, which comes back with no context error in its chain.
 var Retryable = retryable
+
+// MaxEventNameInLog is maxEventNameInLog, for the test of the bound on an ignored event's name.
+const MaxEventNameInLog = maxEventNameInLog

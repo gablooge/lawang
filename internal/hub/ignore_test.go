@@ -86,19 +86,46 @@ func TestAForgedIgnoredEventIsStillUnverified(t *testing.T) {
 }
 
 // The event name is the one value of the provider's that reaches the log line, so a name that is
-// not the plain constant the contract promises is replaced rather than logged.
+// not the plain constant the contract promises is replaced rather than logged: one with a
+// character outside a-z, 0-9 and '_', an empty one, and one longer than the bound. The bound
+// itself and a real name are the controls, logged as they stand.
 func TestAnIgnoredEventNameThatIsNotPlainIsNotLogged(t *testing.T) {
 	t.Parallel()
-	e := setup(t)
-	e.register(tenantA, "W1", "W1", "S1", secretA)
-	logs := &lockedBuffer{}
-	h, entry := e.hub(ignoresAll{fake.New(fake.DefaultKey), "Deleted: placeholder@example.com"},
-		hub.Options{Logger: slog.New(slog.NewTextHandler(logs, nil))})
-	if got := e.accept(h, entry, signed(delivery("W1", "S1", "1"), secretA)); got != ingress.Ignored {
-		t.Fatalf("verdict = %s, want ignored", got)
-	}
-	out := logs.String()
-	if strings.Contains(out, "placeholder@example.com") || !strings.Contains(out, "not a plain event name") {
-		t.Fatalf("the log line carries the provider's text: %q", out)
+	longest := strings.Repeat("a", hub.MaxEventNameInLog)
+	for _, tc := range []struct {
+		name, event string
+		plain       bool
+	}{
+		{"a name with text in it", "Deleted: placeholder@example.com", false},
+		{"an empty name", "", false},
+		{"a name one byte over the bound", longest + "a", false},
+		{"a name at the bound", longest, true},
+		{"a real name", "message_deleted", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := setup(t)
+			e.register(tenantA, "W1", "W1", "S1", secretA)
+			logs := &lockedBuffer{}
+			h, entry := e.hub(ignoresAll{fake.New(fake.DefaultKey), tc.event},
+				hub.Options{Logger: slog.New(slog.NewTextHandler(logs, nil))})
+			if got := e.accept(h, entry, signed(delivery("W1", "S1", "1"), secretA)); got != ingress.Ignored {
+				t.Fatalf("verdict = %s, want ignored", got)
+			}
+			out := logs.String()
+			replaced := strings.Contains(out, `event="(not a plain event name)"`)
+			if tc.plain {
+				if replaced || !strings.Contains(out, "event="+tc.event+" ") {
+					t.Fatalf("a plain name %q was not logged as itself: %q", tc.event, out)
+				}
+				return
+			}
+			if !replaced {
+				t.Fatalf("a name that is not plain (%q) was not replaced: %q", tc.event, out)
+			}
+			if tc.event != "" && strings.Contains(out, tc.event) {
+				t.Fatalf("the log line carries the provider's text: %q", out)
+			}
+		})
 	}
 }
