@@ -797,6 +797,44 @@ func TestRunSweepsOnItsOwnTickerUntilStopped(t *testing.T) {
 	}
 }
 
+// A subscription nobody here can renew (its provider is not served by this deployment, is served
+// without a registrar, or has a registrar that panics) is a failure like any other: counted and
+// put off, never renewed by nobody in silence and never retried at every pass.
+func TestASubscriptionNobodyCanRenewIsAFailureAndNotASpin(t *testing.T) {
+	t.Parallel()
+	c := newClock()
+	p := &panicking{leasing: newLeasing(c, 15*time.Minute)}
+	e := setupRenewal(t, c, p, fake.New("plain"))
+	e.connect(p, tenantA, nil)
+	due := c.Now().Add(time.Minute)
+	for _, key := range []string{"unserved", "plain"} {
+		if _, err := e.subs.Register(e.ctx, provider.Subscription{Tenant: tenantB, Provider: key, Resource: "R-" + key,
+			Workspace: "W", Secret: []byte("s"), RenewAt: due}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c.advance(46 * time.Minute)
+	e.once()
+	for _, r := range e.rows() {
+		if r.Failures != 1 || r.RenewAt == nil || !r.RenewAt.Equal(c.Now().Add(worker.DefaultRenewalRetry)) {
+			t.Errorf("the row %+v was not counted as a failure and put off", r)
+		}
+	}
+	for _, said := range []string{"does not serve the subscription's provider", "cannot renew a registration", "the registrar panicked"} {
+		if !strings.Contains(e.logs.String(), said) {
+			t.Errorf("the log does not say %q: %s", said, e.logs.String())
+		}
+	}
+}
+
+// panicking is a registrar whose Renew panics.
+type panicking struct{ *leasing }
+
+func (*panicking) Renew(context.Context, provider.Subscription) (provider.Subscription, error) {
+	panic("in Renew")
+}
+
 func TestNewRenewalAndNewSweeperRefuseWhatCannotWork(t *testing.T) {
 	t.Parallel()
 	c := newClock()
