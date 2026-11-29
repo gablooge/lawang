@@ -57,12 +57,19 @@ SELECT id, tenant_id, secret
 -- of that column in the program, which is what makes encrypting it (B13) a change to them and to
 -- one function; a RETURNING list with the secret in it would be a third reader, and one whose
 -- value travels on to the operator API (B14). The caller already holds what it just wrote.
-INSERT INTO subscriptions (id, tenant_id, provider, resource, workspace_id, external_id, secret)
-VALUES (@id, @tenant_id, @provider, @resource, @workspace_id, @external_id, @secret)
+--
+-- A registration is new as far as renewal goes, so its expiry and its next renewal are what the
+-- registrar said, and the failures the old one had are forgotten.
+INSERT INTO subscriptions (id, tenant_id, provider, resource, workspace_id, external_id, secret, expires_at, renew_at)
+VALUES (@id, @tenant_id, @provider, @resource, @workspace_id, @external_id, @secret,
+        sqlc.narg('expires_at')::timestamptz, sqlc.narg('renew_at')::timestamptz)
 ON CONFLICT (tenant_id, provider, resource) DO UPDATE
-   SET workspace_id = EXCLUDED.workspace_id,
-       external_id  = EXCLUDED.external_id,
-       secret       = EXCLUDED.secret
+   SET workspace_id     = EXCLUDED.workspace_id,
+       external_id      = EXCLUDED.external_id,
+       secret           = EXCLUDED.secret,
+       expires_at       = EXCLUDED.expires_at,
+       renew_at         = EXCLUDED.renew_at,
+       renewal_failures = 0
 RETURNING id, tenant_id, provider, resource, workspace_id, external_id;
 
 -- name: ListSubscriptions :many
@@ -88,3 +95,53 @@ SELECT id, tenant_id, provider, resource, workspace_id, external_id
 DELETE FROM subscriptions
  WHERE tenant_id = @tenant_id
    AND id = @id;
+
+-- name: DueSubscriptions :many
+-- The subscriptions whose renewal is due, across tenants, for the renewal sweep (B19, ADR 20). It
+-- runs as lawang_worker, which may read these three columns of this table and nothing else, so it
+-- returns which subscription and whose, and the sweep reads the rest bound to that tenant.
+--
+-- @now is the sweep's own clock and never the server's, so a test can move it. The partial index
+-- subscriptions_renew_due serves both the predicate and the order, and the limit bounds one pass.
+SELECT id, tenant_id
+  FROM subscriptions
+ WHERE renew_at <= @now::timestamptz
+ ORDER BY renew_at
+ LIMIT @max_rows;
+
+-- name: SubscriptionForRenewal :one
+-- One subscription as the renewal sweep renews it, bound to its tenant, as the application role.
+-- Not the secret: renewing a registration is authenticated with the tenant's API token, and the
+-- two candidate queries stay the only readers of that column.
+SELECT id, provider, resource, workspace_id, external_id, expires_at, renew_at, renewal_failures
+  FROM subscriptions
+ WHERE tenant_id = @tenant_id
+   AND id = @id;
+
+-- name: RecordRenewal :execrows
+-- Writes what a renewal returned over the row it renewed, bound to its tenant. It matches only
+-- while the row still records the registration the sweep renewed (@previous_external): a row that
+-- was deleted meanwhile, or registered again by the operator API, is left as it is, and the
+-- sweep removes at the provider whatever its renewal created that no row now records.
+--
+-- An empty secret is "unchanged": a renewal that only extends a registration has no new one to
+-- give, and the column refuses an empty value anyway.
+UPDATE subscriptions
+   SET external_id      = @external_id,
+       secret           = CASE WHEN octet_length(@secret::bytea) > 0 THEN @secret::bytea ELSE secret END,
+       expires_at       = sqlc.narg('expires_at')::timestamptz,
+       renew_at         = sqlc.narg('renew_at')::timestamptz,
+       renewal_failures = 0
+ WHERE tenant_id = @tenant_id
+   AND id = @id
+   AND external_id = @previous_external;
+
+-- name: RecordRenewalFailure :execrows
+-- Counts a renewal that failed and puts the next attempt at @renew_at, bound to the tenant, on the
+-- same condition as RecordRenewal.
+UPDATE subscriptions
+   SET renewal_failures = renewal_failures + 1,
+       renew_at         = @renew_at::timestamptz
+ WHERE tenant_id = @tenant_id
+   AND id = @id
+   AND external_id = @previous_external;

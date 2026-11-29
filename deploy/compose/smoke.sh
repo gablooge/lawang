@@ -217,6 +217,15 @@ for service in serve worker; do
 done
 pass "the worker is draining, restarts unless stopped, and the insecure switches are announced"
 
+# 7d. The renewal sweep runs in the worker, beside the drain (B19, ADR 20), and nowhere else: a
+# sweep started by serve as well would be a second process taking the same lock.
+dc logs --no-color worker | grep -q 'msg="sweep started".* sweep=renewal' ||
+	fail "the worker did not start the renewal sweep"
+if dc logs --no-color serve | grep -q "sweep started"; then
+	fail "serve started a renewal sweep, which is the worker's"
+fi
+pass "the worker runs the renewal sweep, and serve does not"
+
 # 8. The fake ClickUp API answers the fixtures to an account it holds, and refuses what the real
 # one refuses. The account is added on the control port, which is not published either.
 task=/api/v2/task/86a1b2

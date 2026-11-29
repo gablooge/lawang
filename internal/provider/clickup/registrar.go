@@ -24,6 +24,10 @@ const TokenField = "token"
 // which is maxTeams.
 const DefaultCleanupTimeout = 60 * time.Second
 
+// DefaultRecheckEvery is how often the renewal sweep checks each ClickUp webhook when
+// Options.RecheckEvery is zero: once a day, one request per workspace per tenant.
+const DefaultRecheckEvery = 24 * time.Hour
+
 // maxTeams bounds how many workspaces one token may cover. A ClickUp account is in a handful of
 // workspaces; an answer naming more is not one this registrar will create webhooks for one by one.
 const maxTeams = 100
@@ -161,14 +165,62 @@ func (p *Provider) Register(ctx context.Context, t tenancy.ID, cred provider.Cre
 			// ClickUp answered 200 without an id or a secret this package can use.
 			return fail(fmt.Errorf("%w: the webhook ClickUp returned for a workspace: %w", ErrAPI, err))
 		}
+		sub.RenewAt = p.now().Add(p.recheck)
 		out = append(out, sub)
 	}
 	return out, nil
 }
 
-// Renew returns s: a ClickUp webhook does not expire.
-func (p *Provider) Renew(_ context.Context, s provider.Subscription) (provider.Subscription, error) {
-	return s, nil
+// Renew checks the ClickUp webhook s records and brings it back if it is gone. A ClickUp webhook
+// does not expire, so there is nothing to extend; what can happen to one is that somebody deletes
+// it in ClickUp, or that ClickUp suspends it after deliveries failed, and either way its
+// workspace's changes stop arriving with nothing to show for it. So the renewal sweep calls this
+// every RecheckEvery (Register sets the first RenewAt), with the tenant's token from Tokens:
+//
+//   - The webhook is updated in place (PUT /webhook/{id}, the call Register makes for an existing
+//     one), which sets the endpoint and the events again and its status to active, so a
+//     suspended webhook delivers again. Its id stays the same.
+//   - A webhook ClickUp no longer has (404) is created again for the workspace s covers, and the
+//     new one is returned, with its new id and secret. The sweep writes it over the row only
+//     while the row still records the old one, and deregisters it otherwise.
+//
+// The refusals are Register's: a token ClickUp refuses is provider.ErrBadCredential, and a
+// deployment with no WebhookEndpoint is provider.ErrNotConfigured, because neither call can be
+// made without one.
+func (p *Provider) Renew(ctx context.Context, s provider.Subscription) (provider.Subscription, error) {
+	if s.Provider != Key || !validID(s.External) || !validID(s.Resource) {
+		return provider.Subscription{}, fmt.Errorf("%w: not a ClickUp subscription with a workspace and a webhook id", ErrBadRegistration)
+	}
+	if p.endpoint == "" {
+		return provider.Subscription{}, fmt.Errorf("%w: ClickUp needs a public URL to post to, and LAWANG_PUBLIC_BASE_URL is not set", provider.ErrNotConfigured)
+	}
+	token, err := p.api.tokens.Token(ctx, s.Tenant)
+	if err != nil {
+		return provider.Subscription{}, err
+	}
+	wh, err := p.api.updateWebhook(ctx, token, s.External, p.endpoint)
+	if errors.Is(err, ErrNotFound) {
+		wh, err = p.api.createWebhook(ctx, token, s.Resource, p.endpoint)
+	}
+	if err != nil {
+		return provider.Subscription{}, credentialError(err)
+	}
+	renewed, err := SubscriptionFor(s.Tenant, s.Resource, wh.Webhook.ID, []byte(wh.Webhook.Secret))
+	if err != nil {
+		// ClickUp answered 200 without an id or a secret this package can use. A webhook this
+		// call created and cannot describe is one no row would record, so it is removed again.
+		if wh.Webhook.ID != s.External && validID(wh.Webhook.ID) {
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.cleanup)
+			defer cancel()
+			if derr := p.api.deleteWebhook(cctx, token, wh.Webhook.ID); derr != nil && !errors.Is(derr, ErrNotFound) {
+				return provider.Subscription{}, fmt.Errorf("%w: the webhook ClickUp returned for a workspace: %w (and the webhook this call created could not be removed again: check ClickUp's webhook list)", ErrAPI, err)
+			}
+		}
+		return provider.Subscription{}, fmt.Errorf("%w: the webhook ClickUp returned for a workspace: %w", ErrAPI, err)
+	}
+	renewed.ID = s.ID
+	renewed.RenewAt = p.now().Add(p.recheck)
+	return renewed, nil
 }
 
 // Deregister deletes the ClickUp webhook s records, with the tenant's token from Tokens. A webhook

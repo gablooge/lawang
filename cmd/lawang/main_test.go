@@ -639,6 +639,17 @@ func TestTheWorkerDrainsUntilItIsStopped(t *testing.T) {
 	if !strings.Contains(errOut.String(), `msg="drain stopped"`) {
 		t.Errorf("the worker did not say it stopped: %s", errOut.String())
 	}
+	// The renewal sweep runs beside the drain (B19, ADR 20), and stops with it.
+	// Sweeper.Run logs both, so neither is there unless the sweep really ran.
+	for _, said := range []string{`msg="sweep started"`, `msg="sweep stopped"`} {
+		found := false
+		for _, line := range strings.Split(errOut.String(), "\n") {
+			found = found || strings.Contains(line, said) && strings.Contains(line, "sweep=renewal")
+		}
+		if !found {
+			t.Errorf("the worker did not log %s for the renewal sweep: %s", said, errOut.String())
+		}
+	}
 }
 
 func TestMigrateBootstrapPrintsTheScriptWithoutConfiguration(t *testing.T) {

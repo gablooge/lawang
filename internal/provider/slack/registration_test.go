@@ -209,13 +209,15 @@ func TestWorkspacesAndTenantsResolveToThemselves(t *testing.T) {
 }
 
 // One Slack app per deployment (ADR 19, decision 2, the maintainer's of 2026-11-29) means one
-// signing secret, so two tenants who connect one workspace both verify every delivery from it, and
-// the hub parks it as ambiguous rather than choosing (ADR 11). B19's registrar is what refuses the
-// second registration; until it does, this is the answer, and it stores nothing under either
-// tenant.
+// signing secret, so two tenants who connect one workspace would both verify every delivery from
+// it. Since B19 the table refuses the second tenant (TestASecondTenantCannotTakeAWorkspaceAnotherHolds),
+// so this state is built here by taking that index away first. The hub's answer to it is kept
+// anyway, because it is the hub's guarantee and not the table's: parked as ambiguous rather than
+// chosen (ADR 11), and stored under neither tenant.
 func TestTwoTenantsOnOneWorkspaceThroughTheOneAppAreParked(t *testing.T) {
 	t.Parallel()
 	e := setupRegistration(t)
+	e.allowTwoTenantsOnOneWorkspace()
 	e.register(tenantA, team1, secretA)
 	e.register(tenantB, team1, secretA)
 	if got := e.deliver(team1, secretA, signedAt); got != ingress.Parked {
@@ -225,6 +227,20 @@ func TestTwoTenantsOnOneWorkspaceThroughTheOneAppAreParked(t *testing.T) {
 		if row.Tenant != "_parked" {
 			t.Fatalf("an ambiguous delivery was stored under tenant %s", row.Tenant)
 		}
+	}
+}
+
+// allowTwoTenantsOnOneWorkspace drops, as the superuser, the index that holds a Slack workspace to
+// one tenant (migration 00009), so that a test can build the state it refuses.
+func (r *regEnv) allowTwoTenantsOnOneWorkspace() {
+	r.t.Helper()
+	conn, err := pgx.Connect(r.ctx, r.tdb.AdminURL)
+	if err != nil {
+		r.t.Fatalf("connect: %v", err)
+	}
+	defer func() { _ = conn.Close(r.ctx) }()
+	if _, err := conn.Exec(r.ctx, `DROP INDEX lawang.subscriptions_one_tenant_per_slack_workspace`); err != nil {
+		r.t.Fatalf("drop the index: %v", err)
 	}
 }
 

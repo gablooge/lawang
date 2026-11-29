@@ -434,13 +434,130 @@ func TestDeregisterRefuses(t *testing.T) {
 	}
 }
 
-func TestRenewReturnsTheSubscription(t *testing.T) {
+// newRecheckingRegistrar is newRegistrar with a clock of the test's own and a recheck interval.
+func newRecheckingRegistrar(t *testing.T, now func() time.Time, every time.Duration, teams ...string) (*clickup.Provider, *clickuptest.Server) {
+	t.Helper()
+	fake := clickuptest.New(regToken, teams...)
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	p, err := clickup.New(clickup.Options{Tokens: fixedToken(regToken), BaseURL: srv.URL, WebhookEndpoint: regEndpoint,
+		Now: now, RecheckEvery: every})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, fake
+}
+
+// A ClickUp webhook does not expire, so Register sets no expiry; it sets a recheck, counted from
+// the provider's own clock, which is what puts the webhook in front of the renewal sweep at all.
+func TestRegisterSetsARecheckAndNoExpiry(t *testing.T) {
 	t.Parallel()
-	p, _ := newRegistrar(t, regEndpoint, "9001")
-	s := provider.Subscription{ID: "s1", Tenant: testTenant, Provider: clickup.Key, Resource: "9001", External: "wh-1"}
-	got, err := p.Renew(context.Background(), s)
-	if err != nil || got.String() != s.String() {
-		t.Errorf("Renew = %v, %v, want the subscription unchanged: a ClickUp webhook does not expire", got, err)
+	at := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	p, _ := newRecheckingRegistrar(t, func() time.Time { return at }, 3*time.Hour, "9001")
+	subs := register(t, p, nil)
+	if len(subs) != 1 {
+		t.Fatalf("got %d subscriptions, want 1", len(subs))
+	}
+	if !subs[0].Expires.IsZero() {
+		t.Errorf("Expires = %v, want none: a ClickUp webhook does not lapse", subs[0].Expires)
+	}
+	if want := at.Add(3 * time.Hour); !subs[0].RenewAt.Equal(want) {
+		t.Errorf("RenewAt = %v, want %v", subs[0].RenewAt, want)
+	}
+
+	q, _ := newRegistrar(t, regEndpoint, "9001")
+	if got := register(t, q, nil)[0].RenewAt; got.Before(time.Now().Add(clickup.DefaultRecheckEvery - time.Minute)) {
+		t.Errorf("with no RecheckEvery the recheck is at %v, want about %s from now", got, clickup.DefaultRecheckEvery)
+	}
+}
+
+// Renewing an existing webhook updates it in place (which also revives one ClickUp suspended), so
+// the webhook id stays what it was and nothing new is created.
+func TestRenewUpdatesTheWebhookInPlace(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	now := at
+	p, fake := newRecheckingRegistrar(t, func() time.Time { return now }, time.Hour, "9001")
+	sub := withoutSecrets(register(t, p, nil))[0]
+	sub.ID = "01SUB"
+
+	now = at.Add(2 * time.Hour)
+	got, err := p.Renew(context.Background(), sub)
+	if err != nil {
+		t.Fatalf("Renew: %v", err)
+	}
+	if got.External != sub.External || got.ID != sub.ID || got.Tenant != sub.Tenant || got.Resource != sub.Resource {
+		t.Errorf("Renew = %v, want the same webhook of the same row", got)
+	}
+	if len(got.Secret) == 0 {
+		t.Error("Renew returned no secret, although ClickUp's update answers with one")
+	}
+	if want := now.Add(time.Hour); !got.RenewAt.Equal(want) {
+		t.Errorf("RenewAt = %v, want %v: the next recheck is counted from the renewal", got.RenewAt, want)
+	}
+	if n := fake.Count(http.MethodPut, "/api/v2/webhook/"+sub.External); n != 1 {
+		t.Errorf("%d updates of the webhook, want 1", n)
+	}
+	if n := len(fake.Webhooks()); n != 1 {
+		t.Errorf("the fake holds %d webhooks after a renewal, want the 1 it had", n)
+	}
+}
+
+// A webhook somebody deleted in ClickUp answers the update with a 404, and Renew registers it
+// again for the workspace the row covers: that is the recovery the sweep relies on.
+func TestRenewRegistersAgainAWebhookClickUpNoLongerHas(t *testing.T) {
+	t.Parallel()
+	p, fake := newRegistrar(t, regEndpoint, "9001")
+	sub := withoutSecrets(register(t, p, nil))[0]
+	fake.Forget(sub.External)
+
+	got, err := p.Renew(context.Background(), sub)
+	if err != nil {
+		t.Fatalf("Renew: %v", err)
+	}
+	hooks := fake.Webhooks()
+	if len(hooks) != 1 || hooks[0].Team != "9001" || hooks[0].Endpoint != regEndpoint {
+		t.Fatalf("the fake holds %v, want one new webhook on the workspace at the endpoint", hooks)
+	}
+	if got.External != hooks[0].ID || got.External == sub.External || string(got.Secret) != hooks[0].Secret {
+		t.Errorf("Renew = %v, want the new webhook's id and secret", got)
+	}
+	if got.Resource != "9001" || got.Tenant != testTenant || got.RenewAt.IsZero() {
+		t.Errorf("Renew = %v, want the same workspace and tenant, and a next recheck", got)
+	}
+}
+
+func TestRenewRefuses(t *testing.T) {
+	t.Parallel()
+	p, fake := newRegistrar(t, regEndpoint, "9001")
+	sub := withoutSecrets(register(t, p, nil))[0]
+
+	noEndpoint, _ := newRegistrar(t, "", "9001")
+	if _, err := noEndpoint.Renew(context.Background(), sub); !errors.Is(err, provider.ErrNotConfigured) {
+		t.Errorf("no public URL: err = %v, want ErrNotConfigured", err)
+	}
+	for name, s := range map[string]provider.Subscription{
+		"another provider's": {Tenant: testTenant, Provider: "slack", Resource: "9001", External: sub.External},
+		"no webhook id":      {Tenant: testTenant, Provider: clickup.Key, Resource: "9001"},
+		"no workspace":       {Tenant: testTenant, Provider: clickup.Key, External: sub.External},
+	} {
+		if _, err := p.Renew(context.Background(), s); !errors.Is(err, clickup.ErrBadRegistration) {
+			t.Errorf("%s: err = %v, want ErrBadRegistration", name, err)
+		}
+	}
+	q, err := clickup.New(clickup.Options{Tokens: noToken{}, BaseURL: "https://clickup.invalid", WebhookEndpoint: regEndpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Renew(context.Background(), sub); err == nil {
+		t.Error("a tenant with no token renewed something")
+	}
+	fake.Refuse(http.MethodPut, "/api/v2/webhook/"+sub.External, http.StatusUnauthorized)
+	if _, err := p.Renew(context.Background(), sub); !errors.Is(err, provider.ErrBadCredential) {
+		t.Errorf("a token ClickUp refuses: err = %v, want ErrBadCredential", err)
+	}
+	if _, err := clickup.New(clickup.Options{Tokens: noToken{}, RecheckEvery: -time.Second}); err == nil {
+		t.Error("New accepted a negative RecheckEvery")
 	}
 }
 

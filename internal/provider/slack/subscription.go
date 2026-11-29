@@ -12,7 +12,7 @@ import (
 // never its value: one of the fields is a secret.
 var ErrBadRegistration = errors.New("slack: bad registration")
 
-// SubscriptionFor is the one shape a Slack registration may take, and the registrar of B19 builds
+// SubscriptionFor is the one shape a Slack registration may take, and the registrar (B19) builds
 // its rows with it rather than filling a provider.Subscription by hand.
 //
 // A Slack app has one request URL and one signing secret, and it is installed in any number of
@@ -29,9 +29,11 @@ var ErrBadRegistration = errors.New("slack: bad registration")
 //     workspace. The hub's workspace lookup matches a row with no registration id, which is the
 //     case that query was written for.
 //   - Secret is the app's signing secret. It is the same for every workspace the app is in,
-//     which is why two tenants connecting one workspace through ONE app both verify and the
-//     delivery is parked as ambiguous: the hub refuses to guess, and the design of the second
-//     tenant is to use an app of its own (ADR 11 decision 5, ADR 19 decision 2).
+//     because a deployment serves exactly one Slack app (ADR 19 decision 2), so two tenants on
+//     one workspace would both verify every delivery from it and the hub would park each one as
+//     ambiguous (ADR 11 decision 5). That state is refused before it exists: the registrar
+//     proves the team id with the tenant's own token, and the table holds one tenant per Slack
+//     workspace (hub.ErrWorkspaceHeld, migration 00009).
 func SubscriptionFor(t tenancy.ID, teamID string, signingSecret []byte) (provider.Subscription, error) {
 	if _, err := tenancy.Parse(t.String()); err != nil {
 		return provider.Subscription{}, fmt.Errorf("%w: tenant: %w", ErrBadRegistration, err)

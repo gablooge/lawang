@@ -346,8 +346,25 @@ type Registrar interface {
 	// A credential the provider will not take is ErrBadCredential, so the operator API can tell
 	// the operator's mistake from the provider's outage.
 	Register(ctx context.Context, t tenancy.ID, cred Credential, existing []Subscription) ([]Subscription, error)
-	// Renew extends a registration that expires (a Microsoft Graph subscription lasts hours) and
-	// returns it as it now stands. A provider whose registrations do not expire returns s.
+	// Renew extends a registration and returns it as it now stands. The renewal sweep (B19,
+	// internal/worker) calls it once s.RenewAt has passed, with s as the table holds it, so its
+	// Secret is empty, and writes what it returns over the row, under s.Tenant: Renew reads that
+	// tenant's credential and no other.
+	//
+	// What it returns sets the next renewal: Expires and RenewAt as Register would set them, the
+	// zero RenewAt for a registration nothing needs to renew again. A Secret is written only when
+	// it is not empty, so a renewal that only extends a registration leaves it empty.
+	//
+	// **A registration the provider no longer has is registered again.** A webhook somebody
+	// deleted at the provider, or one the provider dropped, answers the renewal with a 404; Renew
+	// then creates it anew for s.Resource and returns the new one, with its new External and
+	// Secret. That is the recovery, and it is the registrar's because only the provider's own API
+	// can do it. The sweep writes the new registration over the row only while the row still
+	// records the old one, and deregisters it again otherwise, so a renewal racing a deletion
+	// never brings a deleted connection back.
+	//
+	// A provider whose registrations neither lapse nor can be lost returns s, and its Register
+	// leaves RenewAt zero so the sweep never asks.
 	Renew(ctx context.Context, s Subscription) (Subscription, error)
 	// Deregister removes the provider-side webhook. It is called before the row is deleted, so a
 	// deployment that is taken down stops being sent deliveries it would only park. A webhook the
@@ -413,6 +430,17 @@ type Subscription struct {
 	// resolver role alone, and the two printing methods below redact it, which
 	// TestASubscriptionNeverPrintsItsSecret holds them to.
 	Secret []byte
+
+	// Expires is when the provider lapses the registration unless it is renewed (a Microsoft
+	// Graph subscription lasts days at most), or the zero time for a registration that does not
+	// lapse. Neither ClickUp nor Slack lapses one.
+	Expires time.Time
+	// RenewAt is when the renewal sweep next calls Renew, or the zero time for never. A
+	// registration that lapses must be renewed before it does, so when Expires is set RenewAt
+	// is set and earlier, which hub.Subscriptions.Register and the table both hold it to. One
+	// that does not lapse may still set it, to be checked at the provider every so often: ClickUp
+	// does, because a ClickUp webhook can be deleted or suspended there.
+	RenewAt time.Time
 }
 
 // LogValue is what a structured log line gets: everything but the secret.

@@ -292,9 +292,11 @@ paths:
         done, the error says so.
 
         409 means what the provider issued cannot be stored next to what the tenant already has (a
-        subscription another row records); somebody has to look at it, and repeating the request
-        does not help. 503 is a deployment that cannot register at all (no `LAWANG_PUBLIC_BASE_URL`)
-        or a request that ran out of time.
+        subscription another row records), or, for Slack, that another tenant already holds the
+        workspace the token belongs to ("another tenant already holds this workspace"); somebody
+        has to look at it, and repeating the request does not help. 503 is a deployment that cannot
+        register at all (no `LAWANG_PUBLIC_BASE_URL` for ClickUp, no `LAWANG_SLACK_SIGNING_SECRET`
+        for Slack) or a request that ran out of time.
       requestBody:
         required: true
         content:

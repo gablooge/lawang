@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -46,6 +47,21 @@ var ErrInvalidSubscription = errors.New("hub: invalid subscription")
 // Like ErrInvalidSubscription, the message names no value: what collided is a tenant, a resource
 // and a registration id, on a row that also carries a secret.
 var ErrSubscriptionConflict = errors.New("hub: subscription conflict")
+
+// ErrWorkspaceHeld reports a workspace that another tenant already holds, at a provider whose
+// workspaces belong to one tenant each across the whole deployment (Slack, whose one app signs
+// every workspace's deliveries with one secret: ADR 19 decision 2, migration 00009). A second
+// tenant's row would make every delivery from the workspace ambiguous, so it is refused rather
+// than stored. It wraps ErrSubscriptionConflict, because it is the same kind of refusal: the row
+// is well formed and unusable beside one that exists.
+//
+// It says that the workspace is held and nothing about who holds it. That much is the point of
+// the refusal, and the registrar has already proved, with the tenant's own token, that the tenant
+// asking is in that workspace.
+var ErrWorkspaceHeld = fmt.Errorf("%w: another tenant already holds this workspace", ErrSubscriptionConflict)
+
+// workspaceIndex is the unique index migration 00009 adds, beside registrationIndex.
+const workspaceIndex = "subscriptions_one_tenant_per_slack_workspace"
 
 // registrationIndex is the unique index migration 00006 adds. The name lives here, next to the
 // one query that can trip it, so that mapping the driver's error back to a sentinel is one place
@@ -111,6 +127,8 @@ func (s *Subscriptions) Register(ctx context.Context, sub provider.Subscription)
 			WorkspaceID: sub.Workspace,
 			ExternalID:  sub.External,
 			Secret:      sub.Secret,
+			ExpiresAt:   optionalTime(sub.Expires),
+			RenewAt:     optionalTime(sub.RenewAt),
 		})
 		if err != nil {
 			return err
@@ -131,28 +149,66 @@ func (s *Subscriptions) Register(ctx context.Context, sub provider.Subscription)
 			// encrypting it (B13) a change to them and to one function; a RETURNING list with the
 			// secret in it would be a third reader, and its value would travel on to the operator
 			// API (B14). The upsert writes this value or nothing, so it is what is stored.
-			Secret: sub.Secret,
+			Secret:  sub.Secret,
+			Expires: sub.Expires,
+			RenewAt: sub.RenewAt,
 		}
 		return nil
 	})
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation && pgErr.ConstraintName == registrationIndex {
-			// No value from the row and nothing from the driver's message: PgError.Error()
-			// leaves Detail out, but Detail is where the key values are, and a future pgx that
-			// printed it would put a registration id into every caller's log.
-			return provider.Subscription{}, fmt.Errorf(
-				"%w: another subscription of this tenant and provider already carries this registration id",
-				ErrSubscriptionConflict)
+		if cerr := conflict(err); cerr != nil {
+			return provider.Subscription{}, cerr
 		}
 		return provider.Subscription{}, fmt.Errorf("hub: register subscription: %w", err)
 	}
 	return stored, nil
 }
 
+// conflict maps a refusal by one of the table's two uniqueness rules beyond (tenant, provider,
+// resource) to its sentinel, and returns nil for any other error.
+//
+// No value from the row and nothing from the driver's message: PgError.Error() leaves Detail out,
+// but Detail is where the key values are, and a future pgx that printed it would put a
+// registration id, or another tenant's workspace, into every caller's log.
+func conflict(err error) error {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != uniqueViolation {
+		return nil
+	}
+	switch pgErr.ConstraintName {
+	case registrationIndex:
+		return fmt.Errorf(
+			"%w: another subscription of this tenant and provider already carries this registration id",
+			ErrSubscriptionConflict)
+	case workspaceIndex:
+		return ErrWorkspaceHeld
+	}
+	return nil
+}
+
+// optionalTime is a nullable timestamptz: the zero time is NULL.
+func optionalTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+// fromOptional is the reverse of optionalTime.
+func fromOptional(t *time.Time) time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return *t
+}
+
 // validate holds a subscription to what the table stores and the accept path can use. Every
 // message names a field and no value.
-func validate(sub provider.Subscription) error {
+func validate(sub provider.Subscription) error { return validateFields(sub, true) }
+
+// validateFields is validate, with the secret required or not. A renewal may leave the secret
+// unchanged, which it says with an empty one (Renewed).
+func validateFields(sub provider.Subscription, secretRequired bool) error {
 	if _, err := tenancy.Parse(string(sub.Tenant)); err != nil {
 		return fmt.Errorf("%w: tenant: %w", ErrInvalidSubscription, err)
 	}
@@ -173,10 +229,13 @@ func validate(sub provider.Subscription) error {
 			return fmt.Errorf("%w: the %s id must be at most %d bytes of storable text", ErrInvalidSubscription, k.name, maxDeliveryKeyLen)
 		}
 	}
-	if len(sub.Secret) == 0 {
+	if secretRequired && len(sub.Secret) == 0 {
 		// An empty secret verifies nothing (principle 1), so a row with one would answer 401 for
 		// every delivery it was made for, and only the provider's dashboard would show it.
 		return fmt.Errorf("%w: the secret is empty", ErrInvalidSubscription)
+	}
+	if err := validateRenewal(sub); err != nil {
+		return err
 	}
 	// An id is Lawang's own ULID, 26 characters. It is bounded here because it is half of the
 	// ordering key of every delivery this subscription ever receives, and the outbox refuses an
@@ -184,6 +243,22 @@ func validate(sub provider.Subscription) error {
 	// happily and then have every one of its deliveries parked as poison.
 	if sub.ID != "" && (len(sub.ID) > maxIDLen || !storable(sub.ID)) {
 		return fmt.Errorf("%w: the id must be at most %d bytes of storable text", ErrInvalidSubscription, maxIDLen)
+	}
+	return nil
+}
+
+// validateRenewal holds a subscription's two renewal times to what the sweep can act on. A
+// registration that lapses and has no renewal, or whose renewal is due only once it has lapsed,
+// stops delivering on a date nobody is told about.
+func validateRenewal(sub provider.Subscription) error {
+	if sub.Expires.IsZero() {
+		return nil
+	}
+	if sub.RenewAt.IsZero() {
+		return fmt.Errorf("%w: a subscription that expires needs a time to be renewed at", ErrInvalidSubscription)
+	}
+	if !sub.RenewAt.Before(sub.Expires) {
+		return fmt.Errorf("%w: a subscription must be renewed before it expires", ErrInvalidSubscription)
 	}
 	return nil
 }

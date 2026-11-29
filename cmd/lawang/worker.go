@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"log/slog"
+	"sync"
 
 	"github.com/gablooge/lawang/internal/appversion"
 	"github.com/gablooge/lawang/internal/config"
 	"github.com/gablooge/lawang/internal/pipeline"
 	"github.com/gablooge/lawang/internal/provider"
+	"github.com/gablooge/lawang/internal/provider/slack"
 	"github.com/gablooge/lawang/internal/store"
 	"github.com/gablooge/lawang/internal/tenantsink"
 	"github.com/gablooge/lawang/internal/vault"
@@ -15,9 +17,14 @@ import (
 )
 
 // runWorker is the worker role: the drain (architecture 3.2), claiming outbox rows across tenants
-// and carrying each to its tenant's sink, until ctx is cancelled, and then letting what is in
-// flight finish (internal/worker, Drain.Run). The maintenance sweeps of architecture section 2
-// (renewal, reconciliation, access sync, retention) are later items and are not run here.
+// and carrying each to its tenant's sink, and beside it the renewal sweep (B19, ADR 20), until ctx
+// is cancelled, and then letting what is in flight finish (internal/worker, Drain.Run and
+// Sweeper.Run). The two are independent goroutines, so a slow renewal never holds up a delivery.
+// The other maintenance sweeps of architecture section 2 (reconciliation, access sync, retention)
+// are later items and are not run here.
+//
+// The renewal sweep runs in every worker replica and on one of them at a time: each ticks, and
+// the one that takes the sweep's advisory lock renews what is due (store.WithSweepLock).
 //
 // Each tenant's sink is the one its operator configured through PUT /v1/sink, read from the vault
 // on every delivery (internal/tenantsink, ADR 18). A tenant with none has its rows halted, not
@@ -54,8 +61,23 @@ func runWorker(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 	if err != nil {
 		return err
 	}
+	renewal, err := worker.NewRenewal(db, reg, worker.RenewalOptions{Logger: logger})
+	if err != nil {
+		return err
+	}
+	sweeper, err := worker.NewSweeper(db, "renewal", store.SweepRenewal, renewal.Pass, worker.SweepOptions{Logger: logger})
+	if err != nil {
+		return err
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_ = sweeper.Run(ctx) // it logs its start and its stop, and returns nil once ctx is done
+	})
 	logger.Info("draining", "version", appversion.String())
-	if err := drain.Run(ctx); err != nil {
+	err = drain.Run(ctx)
+	wg.Wait()
+	if err != nil {
 		return err
 	}
 	logger.Info("drain stopped")
@@ -69,13 +91,25 @@ func runWorker(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 // It is also where both roles announce the two insecure switches (newClickUp the provider one,
 // this the sink one), because it is the one function both of them run and the wiring test runs
 // too: serve stores sink endpoints and the worker delivers to them, so each says so at start.
+//
+// Slack is in the list only when LAWANG_SLACK_SIGNING_SECRET is set (ADR 20). Without the one
+// app's signing secret no Slack workspace can be registered and no challenge can be checked, so a
+// deployment that has not configured a Slack app does not serve /ingress/slack at all.
 func newRegistry(cfg config.Config, v vault.Vault, logger *slog.Logger) (*provider.Registry, error) {
 	warnInsecureSinks(cfg, logger)
 	cu, err := newClickUp(cfg, v, logger)
 	if err != nil {
 		return nil, err
 	}
-	return provider.NewRegistry(cu)
+	providers := []provider.Provider{cu}
+	if cfg.SlackSigningSecret != "" {
+		sl, err := slack.New(slack.Options{Tokens: slack.VaultTokens(v), SigningSecret: []byte(cfg.SlackSigningSecret)})
+		if err != nil {
+			return nil, err
+		}
+		providers = append(providers, sl)
+	}
+	return provider.NewRegistry(providers...)
 }
 
 // warnInsecureSinks logs, once at start, that LAWANG_INSECURE_SINKS is set: records and sink

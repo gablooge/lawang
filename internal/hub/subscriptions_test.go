@@ -461,8 +461,14 @@ func TestTheCandidateLookupUsesAnIndex(t *testing.T) {
 // planner constant-folds a literal and cannot fold a parameter.
 func (e *env) explainAsSent(query, args string, run func(*hubdb.Queries) error) string {
 	e.t.Helper()
+	return e.explainAsSentAs(store.RoleResolver, query, args, run)
+}
+
+// explainAsSentAs is explainAsSent under another helper role, for a query that role runs.
+func (e *env) explainAsSentAs(role store.Role, query, args string, run func(*hubdb.Queries) error) string {
+	e.t.Helper()
 	var plan strings.Builder
-	err := e.db.RoleTx(e.ctx, store.RoleResolver, func(tx pgx.Tx) error {
+	err := e.db.RoleTx(e.ctx, role, func(tx pgx.Tx) error {
 		if err := run(hubdb.New(tx)); err != nil {
 			return fmt.Errorf("run %s: %w", query, err)
 		}

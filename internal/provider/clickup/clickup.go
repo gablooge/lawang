@@ -91,7 +91,8 @@ type Options struct {
 	PerMinute int
 	// Burst is how many requests may be made back to back. Zero means DefaultBurst.
 	Burst int
-	// Now is the clock the rate limiter reads. Nil means time.Now.
+	// Now is the clock the rate limiter reads, and the one a registration's next recheck is
+	// counted from. Nil means time.Now.
 	Now func() time.Time
 	// WebhookEndpoint is the public URL ClickUp posts this deployment's deliveries to:
 	// LAWANG_PUBLIC_BASE_URL followed by /ingress/clickup. Empty means the deployment configured
@@ -102,6 +103,11 @@ type Options struct {
 	// CleanupTimeout bounds the whole of a failed registration's cleanup. Zero means
 	// DefaultCleanupTimeout.
 	CleanupTimeout time.Duration
+	// RecheckEvery is how long after a registration or a renewal the renewal sweep checks a
+	// webhook at ClickUp again (provider.Subscription.RenewAt). Zero means DefaultRecheckEvery.
+	// A ClickUp webhook does not expire, so this is not a renewal deadline: it bounds how long a
+	// webhook deleted or suspended at ClickUp goes unnoticed before Renew brings it back.
+	RecheckEvery time.Duration
 }
 
 // Provider is the ClickUp integration. Build one with New and register it like any other
@@ -111,6 +117,8 @@ type Provider struct {
 	api      *api
 	endpoint string
 	cleanup  time.Duration
+	recheck  time.Duration
+	now      func() time.Time
 }
 
 // New returns a ClickUp provider. It refuses an Options with no Tokens, and a BaseURL that is not
@@ -132,7 +140,18 @@ func New(opts Options) (*Provider, error) {
 	if cleanup == 0 {
 		cleanup = DefaultCleanupTimeout
 	}
-	return &Provider{api: a, endpoint: opts.WebhookEndpoint, cleanup: cleanup}, nil
+	if opts.RecheckEvery < 0 {
+		return nil, errors.New("clickup: RecheckEvery cannot be negative")
+	}
+	recheck := opts.RecheckEvery
+	if recheck == 0 {
+		recheck = DefaultRecheckEvery
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Provider{api: a, endpoint: opts.WebhookEndpoint, cleanup: cleanup, recheck: recheck, now: now}, nil
 }
 
 // Key is the provider key.

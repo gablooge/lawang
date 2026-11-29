@@ -31,12 +31,18 @@ sql:
         package: hubdb
         out: internal/hub/hubdb
         sql_package: pgx/v5
+        emit_pointers_for_null_types: true
         omit_unused_structs: true
         overrides:
           - db_type: tenant_id
             go_type: string
           - db_type: timestamptz
             go_type: time.Time
+          - db_type: timestamptz
+            nullable: true
+            go_type:
+              type: time.Time
+              pointer: true
   - engine: postgresql
     schema: migrations
     queries: internal/pipeline/queries.sql

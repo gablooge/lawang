@@ -6,7 +6,9 @@
 // What it implements, and what it deliberately does not:
 //
 //   - provider.Provider and provider.WebhookSource. The Events API is the only way changes arrive
-//     in v0.1; the reconciler is B22 and the registrar is B19.
+//     in v0.1; the reconciler is B22.
+//   - provider.Registrar (B19), which registers nothing at Slack: it proves which workspace a
+//     tenant's bot token is for, with auth.test, and records that workspace (registrar.go).
 //   - provider.Degrader, unlike ClickUp. A Slack message event carries the channel the message
 //     is in, and the channel is all the scope is made of, so a record built from the body alone
 //     derives the same scope through the same function as a hydrated one (ADR 4, decision 7).

@@ -59,6 +59,9 @@ func TestADeletedMessageIsStoredNowhere(t *testing.T) {
 		{"its owner verified it", func(e *regEnv) { e.register(tenantA, team1, secretA) }, team1, "outcome=verified"},
 		{"nobody has connected the workspace", func(*regEnv) {}, team2, `outcome="no owner"`},
 		{"two tenants connected the workspace", func(e *regEnv) {
+			// A state the table refuses since B19, built anyway: see
+			// TestTwoTenantsOnOneWorkspaceThroughTheOneAppAreParked.
+			e.allowTwoTenantsOnOneWorkspace()
 			e.register(tenantA, team1, secretA)
 			e.register(tenantB, team1, secretA)
 		}, team1, `outcome="ambiguous owner"`},

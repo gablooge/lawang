@@ -45,8 +45,10 @@ One binary, two roles, one database.
 Other subcommands: `migrate`, `operator issue|revoke <tenant>`, `connect <provider>`, `sink`,
 `reconcile <tenant> <provider>`, `version`.
 
-**`lawang worker` runs the drain** (since B27) and nothing else yet: the renewal, reconciliation,
-access-sync and retention sweeps are later items. It builds the same provider registry as `serve`
+**`lawang worker` runs the drain** (since B27) **and the renewal sweep** (since B19,
+[ADR 20](adr/0020-registrars-and-renewal-sweep.md)), as independent goroutines: every replica
+ticks, and the one that takes the sweep's advisory lock renews what is due (section 9). The
+reconciliation, access-sync and retention sweeps are later items. It builds the same provider registry as `serve`
 and the same `local` vault under the same key, and each tenant's sink is the one its operator
 configured through `/v1/sink` ([ADR 18](adr/0018-tenant-sink.md)): an `http` sink, whose endpoint
 and bearer token are one vault entry under the reserved key `sink`, read on every delivery, so
@@ -407,7 +409,10 @@ premise attached, because the namespace is split by construction: the outbox set
 of its key and the pipeline clears it, so an ordering-key value is always negative, an
 entity-key value is always non-negative, and ascending order puts the ordering key first by
 itself. Each module keeps 63 bits, and a collision within a module is a wait and not a
-deadlock. Nothing in the drain holds both today, since step 6 takes only entity locks and step
+deadlock. **Sweeps are outside this namespace altogether** (B19, ADR 20 decision 3): their
+election lock is the two-key form, `pg_try_advisory_lock(int4, int4)`, which Postgres keeps in a
+key space that does not overlap the one-key form's, so a sweep can never wait for an ordering key
+or an entity, whatever the values. Nothing in the drain holds both today, since step 6 takes only entity locks and step
 7 only the ordering key's, but the rule is written down because the two orders deadlock against
 each other and nothing in either module would show it.
 
@@ -680,6 +685,7 @@ Three deterministic keys, minted in exactly one package (`internal/ids`) so the 
 | record | `id = "rec_" + blake3(provider, external_id, version, scope, tenant)[:32]` | worker re-drains, backfill overlaps and cosmetically different re-sends all collapse to one id |
 | subscription | unique on `(tenant, provider, resource)` | re-registering updates in place, never duplicates, and the row keeps its id |
 | subscription | unique on `(tenant, provider, external_id)` where the registration id is not empty | two rows of one tenant cannot carry one registration id, so the by-registration probe returns at most one row per tenant (ADR 15, decision 3) |
+| subscription | unique on `(provider, workspace_id)` where the provider is `slack` | one Slack workspace is one tenant's across the deployment, because the one Slack app signs every workspace's deliveries with one secret and two tenants would park every delivery as ambiguous (`hub.ErrWorkspaceHeld`, ADR 20 decision 7). The only uniqueness that spans tenants, and Slack's alone |
 
 Parts are joined with a `0x1F` separator so `("ab","c")` never collides with `("a","bc")`. A part
 that is empty or itself contains `0x1F` is refused with an error rather than hashed: an empty tenant
@@ -950,6 +956,9 @@ type Registrar interface {
 	// existing is what the tenant already has at this provider, without secrets, so that a
 	// re-registration updates it in place (ADR 17).
 	Register(ctx context.Context, t Tenant, cred Credential, existing []Subscription) ([]Subscription, error)
+	// Called by the renewal sweep once s.RenewAt has passed, with s as the table holds it; reads
+	// s.Tenant's credential and no other. A registration the provider no longer has (a 404) is
+	// registered again and returned with its new External and Secret (ADR 20).
 	Renew(ctx context.Context, s Subscription) (Subscription, error)
 	Deregister(ctx context.Context, s Subscription) error
 }
@@ -963,6 +972,8 @@ type Subscription struct {
 	Tenant                 Tenant
 	Workspace, External    string // the provider's own ids, as they appear on a delivery
 	Secret                 []byte
+	Expires                time.Time // when the provider lapses it; zero for never
+	RenewAt                time.Time // when the sweep next calls Renew; zero for never, set and before Expires when Expires is
 }
 // Degrader is the optional capability of a provider that can build a change's records from the
 // webhook body alone, when Hydrate could not reach its API. A degraded record MUST derive its
@@ -1061,7 +1072,7 @@ is the item that decides what a subscription is: the hub resolves deliveries aga
 the subscriptions table stores them. `Degrader` lands with B08, which is the item that has a
 degraded path to take. `Vault` lands with B13, in `internal/vault`, which is also the item that
 gives `Credential` its contents. `Reconciler` and `MemberSource` still wait for the items that
-decide the types they take: `Cursor` is B19's (reconciliation) and `ScopeMembers` is B23's (access
+decide the types they take: `Cursor` is B21's (reconciliation) and `ScopeMembers` is B23's (access
 sync). An interface written before its types are settled is a shape every later item has to
 rewrite, and the rewrite is not free once a provider package implements it.
 
@@ -1076,7 +1087,12 @@ completion whose rows could not all be written, webhooks, rows and credential to
 a refused row nor a refused token leaves anything behind. `lawang serve` registers it, hydrating
 with each tenant's token from the vault, calling the API at `LAWANG_CLICKUP_API_URL` (https only,
 unless `LAWANG_INSECURE_PROVIDER_APIS` is true) and registering its webhooks at
-`LAWANG_PUBLIC_BASE_URL` followed by `/ingress/clickup`.
+`LAWANG_PUBLIC_BASE_URL` followed by `/ingress/clickup`. **A ClickUp webhook does not expire**,
+so the registrar sets no `Expires`; it sets a recheck instead (`RenewAt`, a day after the
+registration by default), because a webhook can be deleted in ClickUp or suspended by it after
+failed deliveries, and either stops a workspace's changes with nothing to show for it. `Renew`
+(B19) updates the webhook in place, which also revives a suspended one, and creates it again for
+the workspace when ClickUp answers 404 ([ADR 20](adr/0020-registrars-and-renewal-sweep.md)).
 
 The second is `internal/provider/slack` (B15, [ADR 19](adr/0019-slack-provider.md)): `Provider`,
 `WebhookSource` and, unlike ClickUp, `Degrader`, because a message event carries the channel and
@@ -1087,16 +1103,24 @@ secret when one is configured (`slack.Options.SigningSecret`) and answered unche
 minutes of `ReceivedAt` in either direction. **A deployment serves exactly one Slack app**, so
 there is one signing secret. A delivery is looked up by its workspace (`team_id`) alone, and a
 subscription row records the workspace and no registration id, because the one app serves every
-workspace it is installed in; two tenants on one workspace are refused at registration (B19, which
-proves the team id from Slack itself) and, until then, parked as ambiguous. `message_deleted` is a
+workspace it is installed in; two tenants on one workspace are refused at registration (B19, below)
+and, in a state built past that refusal, parked as ambiguous. `message_deleted` is a
 `provider.Ignorer` event and is never stored. Hydration is paced per workspace by
 `internal/provider/ratelimit`, the bucket ClickUp uses too, because Slack's limits are per
 workspace, and a rate-limited hydration is retried, never degraded. **Every conversation's scope is
 `slack:channel:{conversation id}`, a direct message's included**: a DM is decided on its own id,
 whose members are its participants, and nothing else marks it, so there is no flag for a sink to
 read. A message's text has Slack's `<...>` link and mention markup unwrapped before masking reads
-it. It implements no `Registrar` yet (B19), so `lawang serve` does not register it, and
-`/ingress/slack` is a 404 like any unregistered provider's.
+it. **It is a `Registrar` since B19, which registers nothing at Slack** ([ADR
+20](adr/0020-registrars-and-renewal-sweep.md)): the Events API subscription is the one app's own
+configuration, so registering a workspace for a tenant means proving which workspace the tenant's
+bot token is for (`auth.test`, with that token) and recording it, and a workspace another tenant
+holds is refused by the table (`hub.ErrWorkspaceHeld`, a 409 at `/v1`). Nothing lapses, so it sets
+no `Expires` and no `RenewAt` and the renewal sweep never touches a Slack row; `Deregister` removes
+nothing at Slack, and an operator who deletes a Slack connection uninstalls the app from the
+workspace too, or its events go on arriving and are parked as unowned. `lawang serve` and the
+worker register Slack only when `LAWANG_SLACK_SIGNING_SECRET` is set; without it `/ingress/slack`
+is a 404 like any unregistered provider's.
 
 `Credential` is the one exception at the provider interface, and it stays opaque there. `Registrar`
 cannot be written without naming it, and no two providers' credentials have a field in common, so
@@ -1348,7 +1372,26 @@ The worker runs each concern as its own goroutine under one cancellable context:
   reason for principle 6.
 - **Sweeps** (renewal, reconcile, access sync, retention, dead-letter re-resolution): each on its
   own ticker. A sweep that must run once per cluster takes a Postgres advisory lock for its
-  duration, so exactly one replica runs it and a crashed holder releases it automatically.
+  duration, so exactly one replica runs it and a crashed holder releases it automatically. As
+  built (B19, `worker.Sweeper` over `store.DB.WithSweepLock`, [ADR
+  20](adr/0020-registrars-and-renewal-sweep.md)): every replica ticks, a minute by default, and
+  tries `pg_try_advisory_lock(int4, int4)` with the sweep's own key; a replica that does not get it
+  skips its turn. The lock is held on a connection taken out of the pool for the pass and closed
+  afterwards, so it is released however the pass ends, a killed process included, no transaction
+  is open while the pass runs, and the lock never goes back into the pool on an idle connection. It
+  costs one connection beyond `pool_max_conns` while a pass runs. The holder pings that connection
+  every five seconds and cancels the pass with `store.ErrSweepLockLost` when it stops answering,
+  because another replica may hold the lock by then; a pass stops between two units of work and
+  never in the middle of one, so a lost lock narrows the overlap to one unit, and every unit is
+  safe to do twice.
+- **The renewal sweep** (B19) finds the subscriptions whose `renew_at` has passed by its own
+  clock (`worker.RenewalOptions.Now`), across tenants as `lawang_worker`, which may read three
+  columns of `subscriptions` and never the secret. Each is then read, renewed and written under its
+  own tenant: `Renew` reads that tenant's credential and no other, and the write matches only
+  while the row still records the registration renewed, so a renewal racing a deletion or a
+  re-registration is left unwritten and what it created is deregistered again, as the row's tenant.
+  A renewal that fails is retried after a minute, doubling to an hour; nothing is removed for
+  failing.
 - **Shutdown:** cancel the context, stop claiming new rows, let in-flight rows finish their
   current transaction, then exit.
 
@@ -1421,6 +1464,10 @@ Each of these came from a real defect or a near miss in the Python predecessor.
 | A claimed row whose worker dies or hangs, every time | unreported | the drain compares `attempts` with the ladder at claim time, before any work, and parks a row past the end of it as `attempts exhausted without a recorded failure`. Without it the row is taken over forever and every later version of its entity waits behind it |
 | Vault unreachable | fail closed | retry on the ladder; nothing is delivered unverified |
 | Accept path out of time (a saturated pool, a slow database) | retryable | 503 with a `Retry-After`, nothing stored |
+| A renewal fails (the provider is down, a token it refuses, a registrar that panics or returns a renewal for another tenant) | retryable | counted on the row (`renewal_failures`) and retried after a minute, doubling to an hour; logged, with `lapsed=true` once the registration has expired; never removed for failing |
+| The provider has deleted a registration (ClickUp answers 404 to the renewal's update) | recoverable | `Renew` registers it again for the row's resource, and the sweep writes the new id and secret over the row, which keeps its own id |
+| A renewal races a deletion or a re-registration of its row | superseded | the row is left as it now is; whatever the renewal created is deregistered again, as the row's tenant and provider |
+| A second tenant connects a Slack workspace another tenant holds | refused | 409 at `/v1` (`hub.ErrWorkspaceHeld`), nothing written, the refused credential not kept |
 
 ---
 
