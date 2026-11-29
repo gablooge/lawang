@@ -25,9 +25,10 @@ const (
 	Development Env = "development"
 )
 
-// devDatabaseURL is where the compose stack of backlog item B27 will put Postgres. Until that item
-// lands nothing in this repository starts such a database. It is only ever used when development
-// is explicit.
+// devDatabaseURL is a Postgres on localhost:5432 with the application role's password set to
+// "lawang": a hand-made local database and nothing more. The compose stack (B27) does not use it.
+// Its Postgres is reachable only inside the stack, under a generated password, and its services
+// are given LAWANG_DATABASE_URL. It is only ever used when development is explicit.
 const devDatabaseURL = "postgres://lawang:lawang@localhost:5432/lawang?sslmode=disable" //nolint:gosec // local development only, never reachable in production
 
 // Config is the full process configuration.

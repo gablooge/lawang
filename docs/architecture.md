@@ -50,6 +50,17 @@ per tenant, and that configuration arrives with the vault (B13) and the operator
 This table describes the role the command will have, and everything else in this document
 describes the drain as it is built.
 
+**The image and the local stack** (B27). The `Dockerfile` builds the binary with
+`CGO_ENABLED=0` and the Makefile's flags and version, and copies it alone onto distroless
+`static`, as the non-root user 65532: no shell, no libc, nothing to run but `lawang`.
+`compose.yaml` runs Postgres (bootstrapped by its init hook from `migrations/bootstrap`, so the
+service itself never connects as a superuser), `migrate` once, `serve`, and a fake ClickUp API
+built from the ClickUp fixtures, with every secret generated into an ignored `.env` and none
+written in the file. It runs with `LAWANG_ENV=production`, and every Lawang service shares one
+`LAWANG_VAULT_KEY`, because the local vault is a table and a key, and a credential sealed by one
+process must open in another. The worker and the stub sink join the stack with B14, which is
+what gives a tenant its sink.
+
 There is **no message broker**. The only queue is the `outbox` table. Retries and the dead-letter
 queue are row states, not topics, so replaying a dead letter is an `UPDATE`, not a re-publish.
 
@@ -1190,6 +1201,8 @@ internal/
     fake/             a strict test double of a webhook provider, imported by tests only
     clickup/  slack/  teams/  outlook/  hubspot/
 migrations/           SQL, embedded into the binary; bootstrap/ is the one-time admin script
+deploy/compose/       the compose stack's Postgres init hook, fake ClickUp API, env generator
+                      and smoke check (Dockerfile and compose.yaml are at the root)
 docs/
 ```
 

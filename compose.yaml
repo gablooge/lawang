@@ -1,0 +1,160 @@
+# The local development stack: Postgres, the migrations, serve and the worker, on one machine with
+# nothing but Docker installed.
+#
+#   make compose-env      once: writes .env with fresh passwords and a fresh vault key
+#   make compose-up       builds the image and starts the stack. It waits for Postgres to be
+#                         healthy and for migrate to finish, and for serve only to be running:
+#                         serve has no healthcheck (the image has no shell or HTTP client to run
+#                         one), and it binds its port a moment later, after the database
+#                         preflight. Retry the first request (deploy/compose/smoke.sh does).
+#   make compose-down     stops it; the database volume is kept
+#
+# No secret is written in this file. Every one of them is a variable that compose refuses to
+# start without (the ":?" form), and "make compose-env" generates them into .env, which git
+# ignores and the image build never sees (.dockerignore). The values are this machine's alone.
+#
+# What runs where:
+#
+#   postgres  Postgres 17. On the first start of an empty volume its init hook runs the bootstrap
+#             (migrations/bootstrap/roles.sql, the same file "lawang migrate bootstrap" prints)
+#             and sets the application role's password from a secret. Nothing after that runs as
+#             a superuser.
+#   migrate   "lawang migrate", once, as the non-superuser role "lawang". It exits 0 when the
+#             schema is current, and serve and the worker wait for that.
+#   serve     the webhook edge and /healthz, on 127.0.0.1 only.
+#   worker    behind the "worker" profile until backlog item B14: the command exits "not built
+#             yet", because a drain needs a sink per tenant and that configuration is B14's.
+#   fake-clickup
+#             ClickUp's API as the acceptance suite fakes it, answered from the ClickUp
+#             fixtures, so that hydration needs no ClickUp account. Internal to the stack.
+#
+# The local vault is not a service. It is the vault_credentials table and LAWANG_VAULT_KEY, and
+# every Lawang service gets the same key from .env. That is the point of setting it here even in
+# development: a key generated per process (what LAWANG_ENV=development does without one) would
+# give serve and the worker different keys, and a credential one of them sealed could not be read
+# by the other. The stub sink is not a service either. It is the in-process strict sink of
+# internal/sink, and which sink a tenant's records go to is per-tenant configuration, which is
+# B14's.
+
+name: lawang
+
+# What every Lawang service shares: the image, the configuration and the hardening.
+x-lawang: &lawang
+  # LAWANG_COMPOSE_IMAGE is for "make compose-smoke", which builds its own tag so that it never
+  # replaces the image of a stack that is already running.
+  image: ${LAWANG_COMPOSE_IMAGE:-lawang:dev}
+  # The image is built locally (by the migrate service below, or by "make image"), never pulled:
+  # there is no registry image named lawang:dev, and one appearing there is not ours to run.
+  pull_policy: never
+  environment:
+    # Production by default, so that this stack refuses what a real deployment refuses: an unset
+    # LAWANG_VAULT_KEY or LAWANG_DATABASE_URL is a startup error here too, never a default.
+    LAWANG_ENV: ${LAWANG_ENV:-production}
+    # The password is hex, which needs no escaping in a URL. A hand-written one with any of
+    # :/@?#% in it has to be percent-encoded.
+    LAWANG_DATABASE_URL: postgres://lawang:${LAWANG_COMPOSE_DB_PASSWORD:?run make compose-env first}@postgres:5432/lawang?sslmode=disable
+    LAWANG_VAULT_KEY: ${LAWANG_VAULT_KEY:?run make compose-env first}
+    LAWANG_LOG_FORMAT: ${LAWANG_LOG_FORMAT:-text}
+    LAWANG_LOG_LEVEL: ${LAWANG_LOG_LEVEL:-info}
+  # The binary writes nothing to disk and needs no privilege: a read-only root, no capabilities,
+  # and no way to gain any. The user is the image's own non-root one, said again here so that a
+  # rebuilt image without USER still does not run as root.
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  postgres:
+    # A minor version, so that a rebuild does not move Postgres under a reviewed stack.
+    # internal/testdb runs the tests on postgres:17-alpine, the same major version; 16 is the
+    # documented minimum (migrations/bootstrap/roles.sql).
+    image: postgres:17.12-alpine
+    environment:
+      # The superuser is "postgres" and never "lawang": the service refuses to start as a
+      # superuser, and the bootstrap creates "lawang" as an ordinary role.
+      POSTGRES_USER: postgres
+      POSTGRES_DB: lawang
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+      - lawang_db_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Run in name order, once, when the volume is empty. The entrypoint runs .sql files with
+      # psql -v ON_ERROR_STOP=1, so a failed bootstrap stops the init where it failed.
+      - ./migrations/bootstrap/roles.sql:/docker-entrypoint-initdb.d/10-bootstrap.sql:ro
+      - ./deploy/compose/postgres/20-app-password.sh:/docker-entrypoint-initdb.d/20-app-password.sh:ro
+    # No port is published. Nothing outside the stack needs the database, and a published 5432
+    # collides with a Postgres already running on the machine. For psql:
+    #   docker compose exec postgres psql -U postgres -d lawang
+    healthcheck:
+      # Over TCP on purpose. During the init the entrypoint runs a temporary server on the Unix
+      # socket only, and a check on the socket would report ready while the bootstrap is still
+      # running; the TCP listener only exists once the init has finished.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "lawang"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  migrate:
+    <<: *lawang
+    build:
+      context: .
+      args:
+        VERSION: ${LAWANG_VERSION:-}
+    pull_policy: build
+    command: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  serve:
+    <<: *lawang
+    command: ["serve"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      # Loopback only. A provider reaches it through the tunnel (make tunnel), which forwards
+      # nothing but /ingress/{provider}. Change the host port with LAWANG_COMPOSE_HTTP_PORT.
+      - "127.0.0.1:${LAWANG_COMPOSE_HTTP_PORT:-8080}:8080"
+    restart: unless-stopped
+
+  worker:
+    <<: *lawang
+    command: ["worker"]
+    # Until B14 the command refuses to run, so it is left out of a plain "docker compose up",
+    # which would otherwise report a failed service every time. "--profile worker" starts it and
+    # shows the refusal. B14 removes the profile and sets restart to unless-stopped.
+    profiles: [worker]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  # ClickUp's API as the acceptance suite fakes it, so that the stack needs no ClickUp account:
+  # deploy/compose/fake-clickup/default.conf says what it answers and what it refuses. A
+  # provider built with clickup.Options.BaseURL http://fake-clickup:8080 hydrates from it. No
+  # port is published, so nothing outside the stack can reach it or pass for it.
+  fake-clickup:
+    image: nginxinc/nginx-unprivileged:1.30.6-alpine3.24
+    volumes:
+      - ./deploy/compose/fake-clickup/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./internal/provider/clickup/testdata:/fixtures:ro
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+secrets:
+  postgres_password:
+    environment: LAWANG_COMPOSE_POSTGRES_PASSWORD
+  lawang_db_password:
+    environment: LAWANG_COMPOSE_DB_PASSWORD
+
+volumes:
+  pgdata:

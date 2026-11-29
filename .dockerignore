@@ -1,0 +1,14 @@
+# The build context is an allow-list: everything is left out unless it is named below. A deny-list
+# would send whatever happens to be in the working tree to the builder, and the working tree is
+# where .env, with the compose stack's generated database passwords and vault key, lives.
+*
+
+!go.mod
+!go.sum
+!cmd/
+!internal/
+!migrations/
+
+# Tests and their data are not part of the binary.
+**/*_test.go
+**/testdata/
