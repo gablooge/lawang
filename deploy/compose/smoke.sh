@@ -136,10 +136,20 @@ pass "migrate exited 0 and the $tables tables belong to the ordinary role lawang
 probe() {
 	dc exec -T fake-clickup wget -q -S -O - "$@" 2>&1 || true
 }
+# answers200 NEEDLE ARGS...: a 200 whose body holds NEEDLE. wget -S writes the status line to
+# stderr and the body to stdout, and the two can arrive in either order, so they are matched
+# separately and never as one ordered pattern.
+answers200() {
+	needle=$1
+	shift
+	out=$(probe "$@")
+	case $out in *"HTTP/1.1 200"*) ;; *) return 1 ;; esac
+	case $out in *"$needle"*) ;; *) return 1 ;; esac
+}
 # serve binds its socket only after the database preflight, and compose reports it up as soon as
 # the process runs, so the first probe may find nothing listening yet. Fifteen seconds is plenty.
 tries=0
-until case $(probe http://serve:8080/healthz) in *"HTTP/1.1 200"*ok*) true ;; *) false ;; esac; do
+until answers200 ok http://serve:8080/healthz; do
 	tries=$((tries + 1))
 	[ "$tries" -lt 30 ] || fail "serve did not answer /healthz with 200 ok"
 	sleep 0.5
@@ -159,14 +169,11 @@ pass "serve answers /healthz and is published on $published, and Postgres is not
 # 8. The fake ClickUp API answers the fixtures and refuses what the real one refuses.
 task=/api/v2/task/86a1b2
 auth="Authorization: a-token-of-this-check"
-case $(probe --header "$auth" "http://fake-clickup:8080$task") in
-*"HTTP/1.1 200"*'"id"'*) ;;
-*) fail "the fake ClickUp API did not answer the fixture task" ;;
-esac
-case $(probe --header "$auth" "http://fake-clickup:8080$task/comment") in
-*"HTTP/1.1 200"*'"comments"'*) ;;
-*) fail "the fake ClickUp API did not answer the fixture comments" ;;
-esac
+# "team_id" is in the task document and not in the comments one, so a swapped alias is caught.
+answers200 '"team_id"' --header "$auth" "http://fake-clickup:8080$task" ||
+	fail "the fake ClickUp API did not answer the fixture task"
+answers200 '"comments"' --header "$auth" "http://fake-clickup:8080$task/comment" ||
+	fail "the fake ClickUp API did not answer the fixture comments"
 case $(probe "http://fake-clickup:8080$task") in
 *"HTTP/1.1 401"*) ;;
 *) fail "the fake ClickUp API answered a request with no Authorization header" ;;
@@ -201,14 +208,36 @@ hardened() {
 	*,no-new-privileges:true,* | *,no-new-privileges,*) ;;
 	*) fail "the $service container can gain privileges (no no-new-privileges)" ;;
 	esac
+	# CapDrop says what compose asked to remove, not what is left: cap_add puts capabilities back
+	# and privileged hands over all of them (and turns off seccomp) with CapDrop still ALL.
+	[ "$(docker inspect --format '{{.HostConfig.Privileged}}' "$id")" = false ] ||
+		fail "the $service container is privileged"
+	[ "$(docker inspect --format '{{len .HostConfig.CapAdd}}' "$id")" = 0 ] ||
+		fail "the $service container adds capabilities back"
 }
 for service in migrate serve fake-clickup; do
 	hardened "$service"
+done
+
+# What the running processes are actually left with, read from the kernel: /proc/1/status of the
+# container, from a throwaway container that shares its PID namespace (serve's image has no cat,
+# and migrate has already exited). Every capability set must be empty, the bounding set included,
+# and no_new_privs must be on.
+for service in serve fake-clickup; do
+	status=$(docker run --rm --pid "container:$(dc ps --quiet "$service")" --entrypoint cat \
+		nginxinc/nginx-unprivileged:1.30.6-alpine3.24 /proc/1/status)
+	for field in CapInh CapPrm CapEff CapBnd CapAmb; do
+		value=$(printf '%s\n' "$status" | sed -n "s/^$field:[[:space:]]*//p")
+		[ "$value" = 0000000000000000 ] ||
+			fail "the $service process has $field ${value:-unreadable}, not an empty set"
+	done
+	[ "$(printf '%s\n' "$status" | sed -n 's/^NoNewPrivs:[[:space:]]*//p')" = 1 ] ||
+		fail "the $service process does not have no_new_privs set"
 done
 for service in migrate serve; do
 	cu=$(docker inspect --format '{{.Config.User}}' "$(dc ps --all --quiet "$service")")
 	[ "$cu" = "65532:65532" ] || fail "the $service container runs as '$cu', not 65532:65532"
 done
-pass "migrate, serve and fake-clickup run read-only, with no capabilities and no-new-privileges, and migrate and serve as 65532"
+pass "migrate, serve and fake-clickup run read-only, unprivileged, with no capability added back and no-new-privileges, serve and fake-clickup hold empty capability sets (bounding included), and migrate and serve run as 65532"
 
 echo "smoke: all checks passed"
