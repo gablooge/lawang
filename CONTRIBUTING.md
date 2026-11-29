@@ -37,9 +37,9 @@ when there are any, are small, self-contained, and need no provider account.
 
 | Tool | Version | What it is for |
 |---|---|---|
-| Go | 1.26.0 or newer (the version in `go.mod`) | building and testing |
+| Go | go1.27.4, which CI and the image use. Any Go from 1.21 on fetches it by itself, from `go.mod`'s `toolchain` line, unless `GOTOOLCHAIN=local` is set (`go.mod`'s `go 1.27.0` is the oldest that builds) | building and testing |
 | Docker | any recent version | the integration tests, and `make sqlc` |
-| golangci-lint | v2.x, CI runs v2.10 | `make lint` |
+| golangci-lint | v2.15, which CI runs; it must be v2.13 or newer, built with Go 1.27 or newer, or it refuses the module | `make lint` |
 | git | any recent version | |
 
 Docker runs two things. The integration tests start a real Postgres with testcontainers, and

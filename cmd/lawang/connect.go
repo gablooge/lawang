@@ -151,14 +151,14 @@ func (c *client) call(ctx context.Context, method, path string, v any) ([]byte, 
 	if err != nil {
 		return nil, connectError("the request could not be encoded")
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(body))
+	// G704, here and at Do below: the URL is LAWANG_API_URL, which apiBase held to an origin,
+	// followed by a constant path and a provider key held to its grammar.
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(body)) //nolint:gosec // G704: see above
 	if err != nil {
 		return nil, connectError("the request could not be built")
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
-	// G704: the URL is LAWANG_API_URL, which apiBase held to an origin, followed by a constant
-	// path and a provider key held to its grammar.
 	resp, err := c.http.Do(req) //nolint:gosec // G704: see above
 	if err != nil {
 		// Not the error itself, which quotes the URL.

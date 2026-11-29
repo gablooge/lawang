@@ -545,7 +545,10 @@ func TestShutdownGivesBackTheRowsItWillNotReach(t *testing.T) {
 	cancel()
 	close(release)
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("Run did not return")
 	}
