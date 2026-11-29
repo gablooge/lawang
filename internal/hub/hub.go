@@ -197,13 +197,26 @@ func (h *Hub) Accept(ctx context.Context, e provider.Entry, req provider.Request
 		return 0, fmt.Errorf("hub: provider %q is not a webhook source", e.Key())
 	}
 
+	// An event the provider never stores is written nowhere, whatever would have become of it:
+	// every place below that would store or park the body asks first. It is decided here, before
+	// anything else, because a delivery with no owner or an ambiguous one is parked WITH its
+	// body, and for this event the body is what must not be kept (Slack's message_deleted
+	// carries the deleted text).
+	ignore := ignoreFor(source, req.Body)
+	park := func(reason outbox.ParkReason, outcome string) (ingress.Verdict, error) {
+		if ignore.ok {
+			return h.ignored(e.Key(), ignore.event, outcome), nil
+		}
+		return h.park(ctx, e.Key(), req.Body, reason)
+	}
+
 	keys, err := h.deliveryKeys(source, req)
 	if err != nil {
 		// The provider does not recognize the body as one of its own, or the keys it read cannot
 		// identify anything. Nothing can be resolved from it, and it is not a signature failure,
 		// so it is parked and answered 2xx like any other delivery nobody owns.
 		h.log.Debug("hub: a delivery carried no usable keys", "provider", e.Key(), "error", err)
-		return h.park(ctx, e.Key(), req.Body, outbox.ParkUnreadable)
+		return park(outbox.ParkUnreadable, "unreadable")
 	}
 
 	candidates, err := h.candidates(ctx, e.Key(), keys)
@@ -215,11 +228,11 @@ func (h *Hub) Accept(ctx context.Context, e provider.Entry, req provider.Request
 		// An unknown workspace: nobody has connected it, or the connection was deleted and the
 		// provider-side webhook stayed behind. Parked, never a 401: there is no signature claim to
 		// reject, and a provider must not be made to retry.
-		return h.park(ctx, e.Key(), req.Body, outbox.ParkNoOwner)
+		return park(outbox.ParkNoOwner, "no owner")
 	case len(candidates) > h.maxCandidates:
 		h.log.Warn("hub: a delivery had more candidate subscriptions than the hub will verify, so it is parked",
 			"provider", e.Key(), "max_candidates", h.maxCandidates)
-		return h.park(ctx, e.Key(), req.Body, outbox.ParkAmbiguousOwner)
+		return park(outbox.ParkAmbiguousOwner, "ambiguous owner")
 	}
 
 	owners, panicked, err := h.verifyAll(ctx, e.Key(), source, req, candidates)
@@ -227,7 +240,7 @@ func (h *Hub) Accept(ctx context.Context, e provider.Entry, req provider.Request
 	case err != nil:
 		return 0, err
 	case panicked:
-		return h.park(ctx, e.Key(), req.Body, outbox.ParkUnverifiable)
+		return park(outbox.ParkUnverifiable, "unverifiable")
 	case len(owners) == 0:
 		// The one thing that answers 401, and the one thing that stores nothing.
 		return ingress.Unverified, nil
@@ -241,10 +254,13 @@ func (h *Hub) Accept(ctx context.Context, e provider.Entry, req provider.Request
 		h.log.Warn("hub: more than one subscription's secret verified one delivery, so it is parked and not routed",
 			"provider", e.Key(), "owners", len(owners),
 			"subscriptions", subscriptions, "tenants", tenants)
-		return h.park(ctx, e.Key(), req.Body, outbox.ParkAmbiguousOwner)
+		return park(outbox.ParkAmbiguousOwner, "ambiguous owner")
 	}
 
 	owner := owners[0]
+	if ignore.ok {
+		return h.ignored(e.Key(), ignore.event, "verified"), nil
+	}
 	_, fresh, err := h.ob.Accept(ctx, owner.tenant, outbox.Delivery{
 		// The registry's own constant, never the path segment the sender wrote.
 		Provider:    e.Key(),
@@ -266,6 +282,53 @@ func (h *Hub) Accept(ctx context.Context, e provider.Entry, req provider.Request
 		return ingress.Duplicate, nil
 	}
 	return ingress.Stored, nil
+}
+
+// ignoring is what the provider said about a delivery it may never store.
+type ignoring struct {
+	event string
+	ok    bool
+}
+
+// ignoreFor asks a provider that can say so whether body is an event it never stores. A
+// provider that is not a provider.Ignorer stores everything it is sent.
+func ignoreFor(source provider.WebhookSource, body []byte) ignoring {
+	ig, ok := source.(provider.Ignorer)
+	if !ok {
+		return ignoring{}
+	}
+	event, ok := ig.Ignored(body)
+	return ignoring{event: event, ok: ok}
+}
+
+// maxEventNameInLog bounds the event name an ignored delivery is logged under.
+const maxEventNameInLog = 64
+
+// ignored is the verdict for a delivery of an event its provider never stores, and the one line
+// that counts it. outcome is what the hub had found out about the owner by then ("verified", "no
+// owner", ...), so an operator can tell real deliveries from a stranger's. Nothing of the body is
+// logged, and the event name is checked to be the plain constant the contract promises, because
+// it is the one value here a provider package hands over.
+func (h *Hub) ignored(providerKey, event, outcome string) ingress.Verdict {
+	if !plainEventName(event) {
+		event = "(not a plain event name)"
+	}
+	h.log.Info("hub: a delivery of an event this provider never stores was answered and dropped",
+		"provider", providerKey, "event", event, "outcome", outcome)
+	return ingress.Ignored
+}
+
+// plainEventName reports whether s is 1 to maxEventNameInLog of a-z, 0-9 and '_'.
+func plainEventName(s string) bool {
+	if s == "" || len(s) > maxEventNameInLog {
+		return false
+	}
+	for i := range len(s) {
+		if c := s[i]; (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 // errNoDeliveryKeys reports a delivery that carries nothing to look a subscription up by.

@@ -1,0 +1,15 @@
+{
+    "ok": true,
+    "channel": {
+        "id": "C0GENERAL",
+        "name": "placeholder-channel",
+        "is_channel": true,
+        "is_group": false,
+        "is_im": false,
+        "is_mpim": false,
+        "is_private": false,
+        "is_archived": false,
+        "is_general": true,
+        "created": 1449252889
+    }
+}

@@ -1,0 +1,35 @@
+[
+  {
+    "format": "lawang.record/v1",
+    "id": "rec_e347709215eeba85ce558efa6cc84ce0",
+    "op": "upsert",
+    "source": "slack",
+    "kind": "message",
+    "external_id": "slack:C0GENERAL:1752064500.000400",
+    "version": "1752064500.000400",
+    "supersedes": null,
+    "occurred_at": "2025-07-09T12:35:00Z",
+    "title": "",
+    "text": "Placeholder text of a reply in a thread.",
+    "author": {
+      "id": "U0PLACEANA",
+      "display": "placeholder-display"
+    },
+    "container": {
+      "kind": "channel",
+      "id": "C0GENERAL"
+    },
+    "visibility": {
+      "scope": "slack:channel:C0GENERAL",
+      "audience": "group"
+    },
+    "origin": {
+      "automation": false,
+      "untrusted": false
+    },
+    "edges": {
+      "reply_parent": "slack:C0GENERAL:1752064245.000200"
+    },
+    "meta": {}
+  }
+]

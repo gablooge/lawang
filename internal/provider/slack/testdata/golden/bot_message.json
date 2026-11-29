@@ -1,0 +1,35 @@
+[
+  {
+    "format": "lawang.record/v1",
+    "id": "rec_040e9b681c9b55a26d32fb627e5d22e6",
+    "op": "upsert",
+    "source": "slack",
+    "kind": "message",
+    "external_id": "slack:G0PLACEPRIV:1752064600.000500",
+    "version": "1752064600.000500",
+    "supersedes": null,
+    "occurred_at": "2025-07-09T12:36:40Z",
+    "title": "",
+    "text": "Placeholder text a bot posted.",
+    "author": {
+      "id": "B0PLACEBOT",
+      "display": "placeholder-deploy-bot"
+    },
+    "container": {
+      "kind": "channel",
+      "id": "G0PLACEPRIV"
+    },
+    "visibility": {
+      "scope": "slack:channel:G0PLACEPRIV",
+      "audience": "group"
+    },
+    "origin": {
+      "automation": true,
+      "untrusted": false
+    },
+    "edges": {
+      "reply_parent": null
+    },
+    "meta": {}
+  }
+]

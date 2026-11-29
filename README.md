@@ -34,7 +34,12 @@ clean, permission-stamped record delivered exactly once to your memory, search, 
 > parent, against payloads built from ClickUp's published documentation until B12 records real
 > ones. `lawang serve` registers it, so a signed delivery for a connected workspace is stored, and
 > `lawang worker` drains it into the sink the tenant's operator configured through `/v1`.
-> **All of it is
+> **Slack** is the second provider package: it answers the Events API's URL challenge,
+> verifies the v0 signature inside Slack's five-minute replay window by the edge's own clock, and
+> turns a message into a record whose scope is its conversation, a direct message's included,
+> with Slack's link markup unwrapped before masking reads the text. Its fixtures come from Slack's
+> documentation too, and `serve` does not register it yet: connecting a Slack workspace through
+> `/v1` needs its registrar, which is B19. **All of it is
 > demonstrated together**: [`internal/acceptance`](internal/acceptance) composes the edge,
 > the hub, the ClickUp provider, the pipeline, the drain and the strict sink over a real Postgres
 > and a real socket, with a fake ClickUp API behind the provider, and every line of M1's acceptance

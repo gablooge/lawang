@@ -1,0 +1,18 @@
+{
+    "ok": true,
+    "user": {
+        "id": "U0PLACEBEN",
+        "team_id": "T0PLACEHOLD",
+        "name": "placeholder-handle",
+        "deleted": false,
+        "real_name": "Placeholder Real Name",
+        "tz": "Etc/UTC",
+        "profile": {
+            "real_name": "Placeholder Real Name",
+            "display_name": "placeholder-display",
+            "email": "placeholder@example.com"
+        },
+        "is_admin": false,
+        "is_bot": false
+    }
+}

@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/gablooge/lawang/internal/record"
 	"github.com/gablooge/lawang/internal/tenancy"
@@ -172,6 +173,19 @@ func (o VersionOrder) String() string {
 // it has more to say) instead of falling back to a scope it guessed.
 var ErrCannotDegrade = errors.New("provider: this change cannot be degraded")
 
+// ErrRateLimited reports a hydration that was not made, or not answered, because of a rate limit:
+// the provider's own limiter would not make the request, or the provider's API refused it as over
+// its limit. A provider wraps it into its own error (errors.Is finds it), and wraps nothing else
+// into it.
+//
+// It is the one hydration error that internal/pipeline treats differently from the rest, and the
+// difference is that it is never degraded: a rate limit is the API saying "later", not "never",
+// so the delivery walks the retry ladder and is hydrated when the limit allows. Degrading it
+// instead would deliver a record with the hydrated record's id and version but without what only
+// hydration adds (an author's name), and nothing would ever replace it, since the ledger skips an
+// id it already holds. Every other hydration error still degrades where the provider can.
+var ErrRateLimited = errors.New("provider: rate limited")
+
 // Degrader is the optional capability of a provider that can build a change's records from the
 // webhook body alone, when Hydrate could not reach its API. Without it a hydration failure simply
 // waits for the API to come back (architecture 3.2, step 4).
@@ -236,7 +250,12 @@ type WebhookSource interface {
 	//
 	// r is the request with its body already read and replaced by http.NoBody: read body, never
 	// r.Body. r is there for the URL and the headers, which is where a challenge often is.
-	Handshake(r *http.Request, body []byte) (Reply, bool)
+	//
+	// receivedAt is the edge's receive time, the same moment it puts on Request.ReceivedAt, so a
+	// challenge that is signed (Slack's, when a signing secret is configured) is judged by the
+	// same clock as a delivery and never by one the provider reads for itself. The zero time
+	// means the caller did not say, and a check with a replay window then refuses.
+	Handshake(r *http.Request, body []byte, receivedAt time.Time) (Reply, bool)
 
 	// DeliveryKeys reads the provider's own identifiers out of a delivery, which are what the
 	// hub looks subscriptions up by. They are untrusted: they say which rows are candidates,
@@ -259,6 +278,29 @@ type WebhookSource interface {
 	// Parse turns a verified delivery into its changes. It runs in the worker, on the stored
 	// bytes, never on the accept path.
 	Parse(body []byte) ([]Change, error)
+}
+
+// Ignorer is the optional capability of a WebhookSource that is sent an event it never stores,
+// and that cannot opt out of being sent it. Slack delivers message_deleted to every app
+// subscribed to message events, and its body carries the deleted text (previous_message), which
+// is exactly the text this program must not keep.
+//
+// The hub asks before it writes anything, and a delivery the provider ignores is answered 2xx and
+// written nowhere: not to the outbox, not to the parked rows, whatever the hub would otherwise
+// have decided about its owner. Verification still runs where there is a candidate to verify
+// against, so a forgery is still a 401. The hub logs one line per ignored delivery, naming the
+// provider and the event and nothing from the body.
+//
+// It is for events the provider has decided, by name, never to turn into a record. An event it
+// merely does not understand is not ignored: it is stored and dead-letters in the worker, so an
+// operator sees it.
+type Ignorer interface {
+	WebhookSource
+	// Ignored reports whether body is an event this provider never stores, and names it. The
+	// name is a constant of the provider package, never text from the body, because it goes to
+	// a log line. It reads body and writes to nothing, it never panics, and it is cheap: it runs
+	// on every delivery, before anything is verified.
+	Ignored(body []byte) (event string, ok bool)
 }
 
 // URLSigner is the optional capability of a WebhookSource whose signature scheme covers
@@ -443,6 +485,18 @@ type Request struct {
 	// here, because the edge builds one Request and has no candidate loop to copy in, and any
 	// other caller of Verify has to copy for itself.
 	Body []byte
+
+	// ReceivedAt is when this deployment finished reading the delivery, by the edge's own clock.
+	// A scheme with a replay window (Slack v0, HubSpot v3) compares its signed timestamp header
+	// against it and refuses a delivery outside the window.
+	//
+	// It is the receiver's clock and never a value from the delivery, and it is a field rather
+	// than a time.Now inside Verify so that the window can be tested at its edges: a check that
+	// read the clock itself could only be tested by faking time for the whole process, and the
+	// "just inside" and "just outside" cases would never get a test. The zero time means the
+	// caller did not say, and a scheme with a window then returns false rather than assume one
+	// (fail closed). A scheme without a window ignores it.
+	ReceivedAt time.Time
 }
 
 // Header is the header fields of one delivery, as a provider sees them: readable, and with no way

@@ -157,7 +157,7 @@ func (p *Provider) VersionOrder() provider.VersionOrder { return provider.Versio
 //
 // It still has to be cheap, because the edge calls it on every delivery before anything is
 // verified.
-func (p *Provider) Handshake(*http.Request, []byte) (provider.Reply, bool) {
+func (p *Provider) Handshake(*http.Request, []byte, time.Time) (provider.Reply, bool) {
 	return provider.Reply{}, false
 }
 
